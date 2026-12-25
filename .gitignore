@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+env/
+
+# Secrets & local configs (NEVER commit real tokens/keys)
+config.local.json
+*.secrets.json
+
+# Runtime state, logs & generated PNG cards
+data/
+logs/
+*.db
+*.sqlite3
+*.png
+!docs/*.png
+
+# OS / Editor
+.DS_Store
+.vscode/
+.idea/

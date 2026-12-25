@@ -1,0 +1,54 @@
+{
+  "universe": {
+    "coins": ["BTC", "ETH", "SOL"],
+    "quote": "USDT",
+    "timeframe": "15m",
+    "poll_interval_sec": 5,
+    "candle_lookback": 160,
+    "usd_inr_rate": 85.5
+  },
+  "session": {
+    "timezone": "Asia/Kolkata",
+    "start_time_ist": "09:00",
+    "end_time_ist": "23:30",
+    "end_action": "hold",
+    "status_interval_min": 60
+  },
+  "pulsar": {
+    "mode": "manual_confirm",
+    "confirm_timeout_sec": 180,
+    "min_consensus_votes": 2,
+    "min_confidence": 65,
+    "single_bot_override_confidence": 88,
+    "max_trades_per_session": 10,
+    "max_open_positions": 3,
+    "initial_capital_inr": 100000.0,
+    "allocation_per_trade_inr": 10000.0,
+    "strike_mode": "ATM",
+    "sl_pct": 25.0,
+    "tp_pct": 50.0,
+    "fee_pct": 0.10,
+    "gst_on_fee_pct": 18.0
+  },
+  "alphas": {
+    "enabled": [
+      "momentum_ema_supertrend_vwap",
+      "us_overlap_breakout",
+      "liquidity_sweep_rsi",
+      "oi_wall_breakout"
+    ],
+    "us_box_start_ist": "14:00",
+    "us_box_end_ist": "18:00",
+    "us_trade_end_ist": "23:30"
+  },
+  "telegram": {
+    "enabled": true,
+    "bot_token": "",
+    "channel_id": "",
+    "admin_user_id": ""
+  },
+  "storage": {
+    "db_path": "data/pulsar.db",
+    "png_dir": "data/cards"
+  }
+}
