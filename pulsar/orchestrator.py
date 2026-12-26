@@ -151,7 +151,7 @@ class PulsarOrchestrator:
                 if time.monotonic() - last_status >= status_every:
                     self.exec_bot.notify_status(self.latest_quotes, self.usd_inr_rate)
                     last_status = time.monotonic()
-                sleep_fn(max(0.5, self.cfg.universe.poll_interval_sec - (time.monotonic() - t0)))
+                time.sleep(max(0.5, self.cfg.universe.poll_interval_sec - (time.monotonic() - t0)))
         except KeyboardInterrupt:
             print("\nKeyboardInterrupt received — finalizing Pulsar session...")
 
@@ -429,4 +429,4 @@ class PulsarOrchestrator:
                 ("SESSION", "09:00-23:30 IST"),
                 ("MODE", "Options-Only (No Coin Purchases)"),
             ],
-        }
+        )
