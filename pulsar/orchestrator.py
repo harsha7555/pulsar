@@ -86,10 +86,10 @@ class PulsarOrchestrator:
         self.force_square_off = cfg.session.end_action == "square_off"
 
         # Daily safety controls
-        self.daily_trades_taken: int = 0
-        self.daily_loss_track: float = 0.0
-        self.daily_profit_track: float = 0.0
-        self.trades_today: list[dict] = []
+        self.daily_trades_taken = 0
+        self.daily_loss_track = 0.0
+        self.daily_profit_track = 0.0
+        self.trades_today = []
 
     def start(self) -> None:
         """Manual start - called via Telegram /startbot command."""
