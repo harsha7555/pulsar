@@ -457,14 +457,18 @@ class PulsarOrchestrator:
         if custom_premium_inr is not None and custom_premium_inr > 0:
             contract.premium_inr = custom_premium_inr
         allocation = self._determine_allocation()
-        pos = self._safe_open_position(
-            contract,
-            item.spot_usd,
-            item.decision.summary,
-            list(item.candles),
-            allocation=allocation,
-            confidence=getattr(item.decision, "avg_confidence", None),
-        )
+        try:
+            pos = self._safe_open_position(
+                contract,
+                item.spot_usd,
+                item.decision.summary,
+                list(item.candles),
+                allocation=allocation,
+                confidence=getattr(item.decision, "avg_confidence", None),
+            )
+        except ValueError as exc:
+            print(f"[Pending exec skipped] {exc}")
+            return
         self.daily_trades_taken = self.exec_bot.trades_taken
         self.trades_today.append(
             {
@@ -478,28 +482,32 @@ class PulsarOrchestrator:
         self.exec_bot.notify_trade_entry(pos, item.candles)
 
     def _manual_buy(self, coin: str, option_type: str, custom_premium_inr: float | None = None) -> None:
-        q = self.latest_quotes.get(coin.upper())
-        if not q:
-            return
+        coin_u = coin.upper()
+        q = self.latest_quotes.get(coin_u)
+        spot_usd = q.ltp if q else 100.0
         contract = self.chain.select_contract(
-            coin=coin.upper(),
+            coin=coin_u,
             option_type=option_type.upper(),
-            spot_usd=q.ltp,
+            spot_usd=spot_usd,
             atr_pct=2.0,
             usd_inr_rate=self.usd_inr_rate,
         )
         if custom_premium_inr is not None and custom_premium_inr > 0:
             contract.premium_inr = custom_premium_inr
         allocation = self._determine_allocation()
-        pos = self._safe_open_position(
-            contract,
-            q.ltp,
-            f"MANUAL {option_type.upper()} {coin.upper()}",
-            self.latest_candles.get(coin.upper(), []),
-            allocation=allocation,
-        )
+        try:
+            pos = self._safe_open_position(
+                contract,
+                spot_usd,
+                f"MANUAL {option_type.upper()} {coin_u}",
+                self.latest_candles.get(coin_u, []),
+                allocation=allocation,
+            )
+        except ValueError as exc:
+            print(f"[Manual buy skipped] {exc}")
+            return
         self.daily_trades_taken = self.exec_bot.trades_taken
-        self.exec_bot.notify_trade_entry(pos, self.latest_candles.get(coin.upper(), []))
+        self.exec_bot.notify_trade_entry(pos, self.latest_candles.get(coin_u, []))
 
     def _exit_positions(
         self,
@@ -529,20 +537,27 @@ class PulsarOrchestrator:
 
         kind = str(act.kind or "").strip().lower()
         payload = str(act.payload or "").strip()
+        callback_id = getattr(act, "callback_id", None) or getattr(act, "callback_query_id", None)
 
         if kind in ("confirm_yes", "confirm", "take", "accept", "buy_pending"):
-            pending_id = payload if payload in self.pending else (next(iter(self.pending.keys()), ""))
-            if pending_id:
+            if self.pending:
+                pending_id = payload if payload in self.pending else next(iter(self.pending.keys()))
                 self._take_pending(pending_id)
-            if act.callback_id:
-                self.notifier.answer_callback(act.callback_id, "Trade confirmed")
+            else:
+                parts = [p for p in payload.split(":") if p]
+                if len(parts) >= 2 and parts[0].upper() in ("BTC", "ETH", "SOL", "BNB", "XRP"):
+                    self._manual_buy(parts[0], parts[1])
+            if callback_id and hasattr(self.notifier, "answer_callback"):
+                self.notifier.answer_callback(callback_id, "Trade confirmed")
             return
 
         if kind in ("confirm_no", "skip", "reject", "decline"):
             if payload in self.pending:
                 self.pending.pop(payload, None)
-            if act.callback_id:
-                self.notifier.answer_callback(act.callback_id, "Skipped")
+            elif self.pending and not payload:
+                self.pending.clear()
+            if callback_id and hasattr(self.notifier, "answer_callback"):
+                self.notifier.answer_callback(callback_id, "Skipped")
             return
 
         if kind == "command":
