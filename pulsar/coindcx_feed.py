@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import os
 import random
 import time
@@ -17,10 +16,20 @@ class UnderlyingQuote:
     """Quote data from CoinDCX API."""
 
     symbol: str
-    last: float
-    bid: float
-    ask: float
-    timestamp: int
+    pair: str = ""
+    coindcx_symbol: str = ""
+    ltp: float = 0.0
+    bid: float = 0.0
+    ask: float = 0.0
+    ts_ms: int = 0
+
+    @property
+    def last(self) -> float:
+        return self.ltp
+
+    @property
+    def timestamp(self) -> int:
+        return self.ts_ms
 
 
 class CoinDCXFeed:
@@ -84,18 +93,22 @@ class CoinDCXFeed:
         quote_upper = quote.upper()
         for coin in coins:
             coin_upper = coin.upper()
+            pair = f"{coin_upper}{quote_upper}"
             market_data = (
-                by_market.get(f"{coin_upper}{quote_upper}")
+                by_market.get(pair)
                 or by_market.get(f"{coin_upper}-{quote_upper}")
                 or by_market.get(coin_upper)
             )
             if market_data:
+                market_symbol = str(market_data.get("symbol") or market_data.get("market") or pair)
                 quotes[coin_upper] = UnderlyingQuote(
                     symbol=coin_upper,
-                    last=float(market_data.get("last_price") or 0.0),
+                    pair=pair,
+                    coindcx_symbol=market_symbol,
+                    ltp=float(market_data.get("last_price") or 0.0),
                     bid=float(market_data.get("bid") or 0.0),
                     ask=float(market_data.get("ask") or 0.0),
-                    timestamp=now_ms,
+                    ts_ms=now_ms,
                 )
         return quotes, None
 
