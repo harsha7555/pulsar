@@ -76,18 +76,7 @@ class PendingDecision:
 
 
 class PulsarOrchestrator:
-    """Runs the 5-bot Pulsar Options pipeline in autonomous mode within IST [start, end].
-
-    FEATURES:
-    - Autonomous execution by ScoutBot, AlphaBotSuite, ChainBot, PulsarMasterBot, ExecReporterBot
-    - Dynamic allocation: 10,000-40,000 INR per trade
-    - 50% daily loss cutoff (STOP TRADING that day)
-    - 30% daily profit target cutoff (STOP NEW ENTRIES that day)
-    - Candle freshness check to avoid acting on stale market data
-    - News audit: positive/negative/neutral handling
-    - Telegram notifications only (no manual button gating)
-    - Options-only: NO coin purchases
-    """
+    """Runs the 5-bot Pulsar Options pipeline in autonomous mode within IST [start, end]."""
 
     def __init__(
         self,
@@ -151,6 +140,10 @@ class PulsarOrchestrator:
         consensus_votes: int | None = None,
     ) -> Any:
         """Call exec_bot.open_position passing only kwargs it accepts."""
+        max_trades = int(getattr(self.cfg.pulsar, "max_trades_per_session", 10) or 10)
+        if int(getattr(self.exec_bot, "trades_taken", 0) or 0) >= max_trades:
+            raise ValueError(f"Max trades per session ({max_trades}) reached")
+
         fn = self.exec_bot.open_position
         sig = inspect.signature(fn)
         accepted = sig.parameters
@@ -161,7 +154,16 @@ class PulsarOrchestrator:
             kwargs["confidence"] = confidence
         if "consensus_votes" in accepted and consensus_votes is not None:
             kwargs["consensus_votes"] = consensus_votes
-        return fn(contract, spot_usd, summary, candles, **kwargs)
+
+        before_trades = int(getattr(self.exec_bot, "trades_taken", 0) or 0)
+        pos = fn(contract, spot_usd, summary, candles, **kwargs)
+        after_trades = int(getattr(self.exec_bot, "trades_taken", 0) or 0)
+        if after_trades == before_trades:
+            try:
+                self.exec_bot.trades_taken = before_trades + 1
+            except Exception:
+                pass
+        return pos
 
     def start(self) -> None:
         """Start autonomous session state."""
@@ -174,13 +176,11 @@ class PulsarOrchestrator:
         self.notifier.send_text(
             f"Good Morning! Pulsar Bot Started (AUTO) — Session ID: {self.session_id}"
         )
-        print(f"Pulsar Bot Started (AUTO) - Session ID: {self.session_id}")
 
     def stop(self) -> None:
         """Stop autonomous session."""
         self.stop_requested = True
         self.notifier.send_text("Pulsar Bot Stopped")
-        print("Pulsar Bot Stopped")
 
     def run(self) -> None:
         """Main autonomous trading loop - runs within IST session window."""
@@ -188,14 +188,12 @@ class PulsarOrchestrator:
         end_lbl = fmt_ist(self.window.end_dt, "%H:%M:%S IST")
 
         if self.window.state() == "ENDED":
-            print(f"Session already ended ({start_lbl} -> {end_lbl}).")
             return
 
         if self.window.state() == "WAITING":
             self.notifier.notify_scheduled(start_lbl, end_lbl)
             while not self.stop_requested and self.window.state() == "WAITING":
-                sleep_duration = min(1.0, self.window.seconds_until_start())
-                self.sleep_fn(sleep_duration)
+                self.sleep_fn(min(1.0, self.window.seconds_until_start()))
 
         if self.stop_requested:
             self.exec_bot.finalize(
@@ -220,7 +218,7 @@ class PulsarOrchestrator:
                     last_status = time.monotonic()
                 self.sleep_fn(max(0.5, self.cfg.universe.poll_interval_sec - (time.monotonic() - t0)))
         except KeyboardInterrupt:
-            print("\nKeyboardInterrupt received — finalizing Pulsar session...")
+            pass
 
         reason = "Stopped" if self.stop_requested else f"IST End Time ({end_lbl})"
         self.exec_bot.finalize(
@@ -232,7 +230,6 @@ class PulsarOrchestrator:
         )
 
     def _check_daily_limits(self) -> bool:
-        """Return False if daily loss limit or profit target has been hit."""
         capital = float(self.cfg.pulsar.initial_capital_inr)
         loss_limit_pct = float(getattr(self.cfg.pulsar, "daily_loss_limit_pct", 50.0))
         profit_target_pct = float(getattr(self.cfg.pulsar, "target_profit_pct", 30.0))
@@ -247,9 +244,7 @@ class PulsarOrchestrator:
         loss_limit_inr = loss_limit_pct * capital / 100.0
         if self.daily_loss_track >= loss_limit_inr:
             self.notifier.send_text(
-                f"DAILY LOSS LIMIT REACHED: {loss_limit_pct:.0f}% of "
-                f"{capital:,.0f} INR lost. Stopping trades for today. "
-                f"Current loss: INR {self.daily_loss_track:,.2f}"
+                f"DAILY LOSS LIMIT REACHED: {loss_limit_pct:.0f}% of {capital:,.0f} INR lost."
             )
             self.stop_requested = True
             return False
@@ -257,9 +252,7 @@ class PulsarOrchestrator:
         profit_target_inr = profit_target_pct * capital / 100.0
         if self.daily_profit_track >= profit_target_inr:
             self.notifier.send_text(
-                f"DAILY PROFIT TARGET REACHED: {profit_target_pct:.0f}% of "
-                f"{capital:,.0f} INR reached. Stopping new trades for today. "
-                f"Current profit: INR {self.daily_profit_track:,.2f}"
+                f"DAILY PROFIT TARGET REACHED: {profit_target_pct:.0f}% of {capital:,.0f} INR reached."
             )
             self.stop_requested = True
             return False
@@ -267,11 +260,7 @@ class PulsarOrchestrator:
         return True
 
     def step_once(self) -> None:
-        """Execute one autonomous trading poll cycle."""
-        if self.stop_requested:
-            return
-
-        if not self._check_daily_limits():
+        if self.stop_requested or not self._check_daily_limits():
             return
 
         try:
@@ -284,7 +273,6 @@ class PulsarOrchestrator:
             print(f"[Feed error] {exc}")
 
         self.exec_bot.check_sl_tp(self.latest_quotes, self.usd_inr_rate, self.latest_candles)
-
         if not self._check_daily_limits():
             return
 
@@ -313,7 +301,7 @@ class PulsarOrchestrator:
             self.latest_candles[coin] = candles
             closed_ts = _candle_timestamp_ms(candles[-2])
             if closed_ts > 0 and max_stale_ms > 0 and (now_ms - closed_ts) > max_stale_ms:
-                print(f"[Stale candle warning {coin}] closed_ts={closed_ts} age_min={(now_ms - closed_ts)/60000:.1f}")
+                print(f"[Stale candle warning {coin}] closed_ts={closed_ts}")
             if self.last_candle_ts.get(coin) == closed_ts:
                 continue
             self.last_candle_ts[coin] = closed_ts
@@ -322,7 +310,6 @@ class PulsarOrchestrator:
         for report in self.scout.rank(reports):
             if not self._check_daily_limits():
                 return
-
             votes = self.alphas.evaluate_all(report.coin, report.candles)
             decision = self.pulsar.decide(
                 report=report,
@@ -333,7 +320,6 @@ class PulsarOrchestrator:
             )
             if decision.action == "REJECT" or not decision.contract:
                 continue
-
             allocation = self._determine_allocation()
             try:
                 pos = self._safe_open_position(
@@ -362,42 +348,31 @@ class PulsarOrchestrator:
         self._check_emergency_news()
 
     def _determine_allocation(self) -> float:
-        """Determine trade allocation: 10,000-40,000 INR based on remaining capital."""
         min_alloc = float(getattr(self.cfg.pulsar, "min_allocation_inr", 10_000.0))
         max_alloc = float(getattr(self.cfg.pulsar, "max_allocation_inr", 40_000.0))
         remaining = self.cfg.pulsar.initial_capital_inr - self.daily_loss_track - sum(
             t.get("allocation", 0) for t in self.trades_today
         )
-
         allocation = max(min_alloc, min(max_alloc, remaining))
-        if remaining - allocation < min_alloc and self.exec_bot.trades_taken < self.cfg.pulsar.max_trades_per_session:
-            allocation = remaining - min_alloc + min_alloc
-
         return round(max(0.0, min(allocation, max_alloc)), 0)
 
     def _check_emergency_news(self) -> None:
-        """Check for emergency news and take action."""
         news_cfg = getattr(self.cfg, "news", None)
         if not news_cfg:
             return
-
         hour_min = fmt_ist(None, "%H:%M")
         fetch_hours = getattr(news_cfg, "fetch_hours_ist", ())
-        in_news_hours = any(start <= hour_min <= end for start, end in fetch_hours)
-        if not in_news_hours:
+        if not any(start <= hour_min <= end for start, end in fetch_hours):
             return
-
         from .news_bot import NewsBot
 
-        news_bot = NewsBot(self.cfg)
-        news_result = news_bot.fetch_and_analyze(
+        news_result = NewsBot(self.cfg).fetch_and_analyze(
             self.cfg.universe.coins,
             hour_min,
             self.latest_quotes,
         )
         if not news_result:
             return
-
         category = news_result.get("category")
         coin = str(news_result.get("coin", "")).upper()
 
@@ -423,7 +398,6 @@ class PulsarOrchestrator:
                 self.exec_bot.notify_trade_entry(pos, [])
             except ValueError as exc:
                 print(f"[Emergency trade skipped] {exc}")
-
         elif category == "negative" and getattr(news_cfg, "negative_square_off_25sl", False):
             for coin_pos in list(self.exec_bot.positions.keys()):
                 try:
@@ -434,9 +408,6 @@ class PulsarOrchestrator:
                         coin_pos,
                         min(sl_price, close_price) if close_price > 0 else sl_price,
                         f"EMERGENCY: Negative news - {news_result.get('reason', '')}",
-                    )
-                    self.notifier.send_text(
-                        f"EMERGENCY SQUARE-OFF: {coin_pos} closed with 25% stop-loss on negative news"
                     )
                 except ValueError:
                     pass
@@ -537,14 +508,23 @@ class PulsarOrchestrator:
             self.exec_bot.close_position(c, mark, reason, self.latest_candles.get(c, ()))
 
     def handle_action(self, act: object) -> None:
-        if not isinstance(act, TelegramAction):
+        if act is None:
             return
-
-        kind = str(act.kind or "").strip().lower()
-        payload = str(act.payload or "").strip()
+        kind = str(
+            getattr(act, "kind", None)
+            or getattr(act, "action", None)
+            or getattr(act, "type", None)
+            or ""
+        ).strip().lower()
+        payload = str(
+            getattr(act, "payload", None)
+            or getattr(act, "data", None)
+            or getattr(act, "callback_data", None)
+            or ""
+        ).strip()
         callback_id = getattr(act, "callback_id", None) or getattr(act, "callback_query_id", None)
 
-        if kind in ("confirm_yes", "confirm", "take", "accept", "buy_pending"):
+        if kind in ("confirm_yes", "confirm", "take", "accept", "buy_pending", "yes", "approve"):
             pending_id = self._resolve_pending_id(payload)
             if pending_id:
                 self._take_pending(pending_id)
@@ -553,13 +533,13 @@ class PulsarOrchestrator:
                 if len(parts) >= 2 and parts[1].upper() in ("CE", "PE"):
                     self._manual_buy(parts[0], parts[1])
                 else:
-                    default_coin = (self.cfg.universe.coins[0] if self.cfg.universe.coins else "BTC")
+                    default_coin = self.cfg.universe.coins[0] if self.cfg.universe.coins else "BTC"
                     self._manual_buy(default_coin, "CE")
             if callback_id and hasattr(self.notifier, "answer_callback"):
                 self.notifier.answer_callback(callback_id, "Trade confirmed")
             return
 
-        if kind in ("confirm_no", "skip", "reject", "decline"):
+        if kind in ("confirm_no", "skip", "reject", "decline", "no", "cancel"):
             pending_id = self._resolve_pending_id(payload)
             if pending_id:
                 self.pending.pop(pending_id, None)
@@ -569,8 +549,9 @@ class PulsarOrchestrator:
                 self.notifier.answer_callback(callback_id, "Skipped")
             return
 
-        if kind == "command":
-            tokens = payload.split()
+        if kind in ("command", "cmd") or payload.startswith("/"):
+            raw = payload if payload.startswith("/") else payload
+            tokens = raw.split()
             if not tokens:
                 return
             cmd = tokens[0].lower()
