@@ -129,6 +129,23 @@ class PulsarOrchestrator:
         self.daily_profit_track: float = 0.0
         self.trades_today: list[dict] = []
 
+    def _get_exec_trades_taken(self) -> int:
+        val = getattr(self.exec_bot, "trades_taken", 0)
+        try:
+            return int(val or 0)
+        except Exception:
+            return 0
+
+    def _bump_exec_trades_taken(self, expected_before: int) -> None:
+        after = self._get_exec_trades_taken()
+        if after == expected_before:
+            for attr in ("trades_taken", "_trades_taken"):
+                try:
+                    setattr(self.exec_bot, attr, expected_before + 1)
+                    break
+                except Exception:
+                    continue
+
     def _safe_open_position(
         self,
         contract: Any,
@@ -141,7 +158,8 @@ class PulsarOrchestrator:
     ) -> Any:
         """Call exec_bot.open_position passing only kwargs it accepts."""
         max_trades = int(getattr(self.cfg.pulsar, "max_trades_per_session", 10) or 10)
-        if int(getattr(self.exec_bot, "trades_taken", 0) or 0) >= max_trades:
+        before_trades = self._get_exec_trades_taken()
+        if before_trades >= max_trades:
             raise ValueError(f"Max trades per session ({max_trades}) reached")
 
         fn = self.exec_bot.open_position
@@ -155,14 +173,8 @@ class PulsarOrchestrator:
         if "consensus_votes" in accepted and consensus_votes is not None:
             kwargs["consensus_votes"] = consensus_votes
 
-        before_trades = int(getattr(self.exec_bot, "trades_taken", 0) or 0)
         pos = fn(contract, spot_usd, summary, candles, **kwargs)
-        after_trades = int(getattr(self.exec_bot, "trades_taken", 0) or 0)
-        if after_trades == before_trades:
-            try:
-                self.exec_bot.trades_taken = before_trades + 1
-            except Exception:
-                pass
+        self._bump_exec_trades_taken(before_trades)
         return pos
 
     def start(self) -> None:
@@ -312,7 +324,7 @@ class PulsarOrchestrator:
                 report=report,
                 votes=votes,
                 usd_inr_rate=self.usd_inr_rate,
-                trades_taken=self.exec_bot.trades_taken,
+                trades_taken=self._get_exec_trades_taken(),
                 open_coins=set(self.exec_bot.positions.keys()),
             )
             if decision.action == "REJECT" or not decision.contract:
@@ -328,7 +340,7 @@ class PulsarOrchestrator:
                     confidence=getattr(decision, "avg_confidence", None),
                     consensus_votes=len(votes),
                 )
-                self.daily_trades_taken = self.exec_bot.trades_taken
+                self.daily_trades_taken = self._get_exec_trades_taken()
                 self.trades_today.append(
                     {
                         "coin": decision.coin,
@@ -442,7 +454,7 @@ class PulsarOrchestrator:
         except ValueError as exc:
             print(f"[Pending exec skipped] {exc}")
             return
-        self.daily_trades_taken = self.exec_bot.trades_taken
+        self.daily_trades_taken = self._get_exec_trades_taken()
         self.trades_today.append(
             {
                 "coin": item.decision.coin,
@@ -479,7 +491,7 @@ class PulsarOrchestrator:
         except ValueError as exc:
             print(f"[Manual buy skipped] {exc}")
             return
-        self.daily_trades_taken = self.exec_bot.trades_taken
+        self.daily_trades_taken = self._get_exec_trades_taken()
         self.exec_bot.notify_trade_entry(pos, self.latest_candles.get(coin_u, []))
 
     def _exit_positions(
