@@ -2,11 +2,9 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Sequence
-
-if TYPE_CHECKING:
-    from .bots.alpha_bots import AlphaBotSuite
+from typing import Sequence
 
 
 @dataclass(frozen=True)
@@ -93,8 +91,33 @@ def vwap(candles: Sequence[Candle]) -> list[float]:
     return out
 
 
-def build_alpha_suite(alpha_cfg: object) -> "AlphaBotSuite":
-    """Lazy factory to avoid circular imports between indicators and alpha_bots."""
-    from .bots.alpha_bots import AlphaBotSuite
+def session_vwap(candles: Sequence[Candle]) -> list[float]:
+    """Compute session VWAP series over the provided candles."""
+    return vwap(candles)
 
-    return AlphaBotSuite(alpha_cfg)
+
+def bollinger_bands(
+    values: Sequence[float],
+    period: int = 20,
+    num_std: float = 2.0,
+) -> tuple[list[float], list[float], list[float]]:
+    """Return (upper, middle, lower) Bollinger Bands for a sequence of prices."""
+    n = len(values)
+    if n == 0 or period <= 0:
+        return [], [], []
+
+    upper: list[float] = []
+    middle: list[float] = []
+    lower: list[float] = []
+
+    for i in range(n):
+        start = max(0, i - period + 1)
+        window = [float(v) for v in values[start : i + 1]]
+        mid = sum(window) / len(window)
+        variance = sum((x - mid) ** 2 for x in window) / len(window)
+        std = math.sqrt(variance)
+        middle.append(mid)
+        upper.append(mid + num_std * std)
+        lower.append(mid - num_std * std)
+
+    return upper, middle, lower
