@@ -31,6 +31,12 @@ class UnderlyingQuote:
     def timestamp(self) -> int:
         return self.ts_ms
 
+    @property
+    def spread_pct(self) -> float:
+        if self.ltp <= 0 or self.ask <= 0:
+            return 0.0
+        return max(0.0, (self.ask - self.bid) / self.ltp * 100.0)
+
 
 class CoinDCXFeed:
     """CoinDCX API client for Live Paper Trading."""
