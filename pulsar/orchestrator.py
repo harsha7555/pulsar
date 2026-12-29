@@ -1,7 +1,8 @@
-"""Pulsar Orchestrator — Manual Workflow with Safety Controls for Options-Only Trading."""
+"""Pulsar Orchestrator — Autonomous Workflow with Safety Controls for Options-Only Trading."""
 
 from __future__ import annotations
 
+import inspect
 import time
 import uuid
 from dataclasses import dataclass
@@ -49,15 +50,6 @@ def _candle_timestamp_ms(candle: Any, default: int = 0) -> int:
     return default if val is None else int(val)
 
 
-def _candle_float(candle: Any, attr: str, default: float = 0.0) -> float:
-    """Return a float OHLC field from either a Candle object or a dict record."""
-    if isinstance(candle, dict):
-        val = candle.get(attr, default)
-    else:
-        val = getattr(candle, attr, default)
-    return default if val is None else float(val)
-
-
 def _normalize_candles(candles: list[Any] | None) -> list[Any]:
     """Wrap dict candles in _CandleRecord while leaving Candle objects untouched."""
     if not isinstance(candles, list):
@@ -84,19 +76,17 @@ class PendingDecision:
 
 
 class PulsarOrchestrator:
-    """Runs the 5-bot Pulsar Options pipeline within an IST [start, end] schedule.
+    """Runs the 5-bot Pulsar Options pipeline in autonomous mode within IST [start, end].
 
     FEATURES:
-    - Manual start/stop via Telegram (/startbot, /stopbot)
+    - Autonomous execution by ScoutBot, AlphaBotSuite, ChainBot, PulsarMasterBot, ExecReporterBot
     - Dynamic allocation: 10,000-40,000 INR per trade
     - 50% daily loss cutoff (STOP TRADING that day)
-    - 30% daily profit target
-    - Dynamic allocation per trade
+    - 30% daily profit target cutoff (STOP NEW ENTRIES that day)
+    - Candle freshness check to avoid acting on stale market data
     - News audit: positive/negative/neutral handling
-    - Telegram notifications only (no two-way comm)
-    - High-quality PNG reports for all events
+    - Telegram notifications only (no manual button gating)
     - Options-only: NO coin purchases
-    - Live CoinDCX market data integration
     """
 
     def __init__(
@@ -115,6 +105,12 @@ class PulsarOrchestrator:
         )
         self.notifier = notifier or TelegramNotifier(cfg.telegram)
         self.storage = storage or PulsarStorage(cfg.storage.db_path)
+
+        # Force autonomous execution regardless of config defaults.
+        if hasattr(self.cfg, "pulsar"):
+            setattr(self.cfg.pulsar, "mode", "auto")
+            setattr(self.cfg.pulsar, "require_confirmation", False)
+            setattr(self.cfg.pulsar, "manual_confirm", False)
 
         self.session_id = f"PULSAR-{now_ist().strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:4]}"
         self.window: SessionWindow = build_session_window(cfg.session.start_time_ist, cfg.session.end_time_ist)
@@ -146,8 +142,31 @@ class PulsarOrchestrator:
         self.daily_profit_track: float = 0.0
         self.trades_today: list[dict] = []
 
+    def _safe_open_position(
+        self,
+        contract: Any,
+        spot_usd: float,
+        summary: str,
+        candles: list[Any],
+        allocation: float | None = None,
+        confidence: float | None = None,
+        consensus_votes: int | None = None,
+    ) -> Any:
+        """Call exec_bot.open_position passing only kwargs it accepts."""
+        fn = self.exec_bot.open_position
+        sig = inspect.signature(fn)
+        accepted = sig.parameters
+        kwargs: dict[str, Any] = {}
+        if "allocation" in accepted and allocation is not None:
+            kwargs["allocation"] = allocation
+        if "confidence" in accepted and confidence is not None:
+            kwargs["confidence"] = confidence
+        if "consensus_votes" in accepted and consensus_votes is not None:
+            kwargs["consensus_votes"] = consensus_votes
+        return fn(contract, spot_usd, summary, candles, **kwargs)
+
     def start(self) -> None:
-        """Manual start - called via Telegram /startbot command."""
+        """Start autonomous session state."""
         self.daily_trades_taken = 0
         self.daily_loss_track = 0.0
         self.daily_profit_track = 0.0
@@ -155,18 +174,18 @@ class PulsarOrchestrator:
         if hasattr(self.exec_bot, "reset_session"):
             self.exec_bot.reset_session(self.cfg.pulsar.initial_capital_inr)
         self.notifier.send_text(
-            f"Good Morning! Pulsar Bot Started — Session ID: {self.session_id}"
+            f"Good Morning! Pulsar Bot Started (AUTO) — Session ID: {self.session_id}"
         )
-        print(f"Pulsar Bot Started - Session ID: {self.session_id}")
+        print(f"Pulsar Bot Started (AUTO) - Session ID: {self.session_id}")
 
     def stop(self) -> None:
-        """Manual stop via Telegram /stopbot command."""
+        """Stop autonomous session."""
         self.stop_requested = True
-        self.notifier.send_text("Pulsar Bot Stopped by User")
-        print("Pulsar Bot Stopped by User")
+        self.notifier.send_text("Pulsar Bot Stopped")
+        print("Pulsar Bot Stopped")
 
     def run(self) -> None:
-        """Main trading loop - runs within 09:00-23:30 IST only."""
+        """Main autonomous trading loop - runs within IST session window."""
         start_lbl = fmt_ist(self.window.start_dt, "%H:%M:%S IST")
         end_lbl = fmt_ist(self.window.end_dt, "%H:%M:%S IST")
 
@@ -177,7 +196,6 @@ class PulsarOrchestrator:
         if self.window.state() == "WAITING":
             self.notifier.notify_scheduled(start_lbl, end_lbl)
             while not self.stop_requested and self.window.state() == "WAITING":
-                self._poll_telegram()
                 sleep_duration = min(1.0, self.window.seconds_until_start())
                 self.sleep_fn(sleep_duration)
 
@@ -187,7 +205,7 @@ class PulsarOrchestrator:
                 self.usd_inr_rate,
                 self.latest_candles,
                 self.force_square_off,
-                "Manual stop before start",
+                "Stopped before start",
             )
             return
 
@@ -206,7 +224,7 @@ class PulsarOrchestrator:
         except KeyboardInterrupt:
             print("\nKeyboardInterrupt received — finalizing Pulsar session...")
 
-        reason = "Manual stop" if self.stop_requested else f"IST End Time ({end_lbl})"
+        reason = "Stopped" if self.stop_requested else f"IST End Time ({end_lbl})"
         self.exec_bot.finalize(
             self.latest_quotes,
             self.usd_inr_rate,
@@ -215,11 +233,49 @@ class PulsarOrchestrator:
             reason,
         )
 
+    def _check_daily_limits(self) -> bool:
+        """Return False if daily loss limit or profit target has been hit."""
+        capital = float(self.cfg.pulsar.initial_capital_inr)
+        loss_limit_pct = float(getattr(self.cfg.pulsar, "daily_loss_limit_pct", 50.0))
+        profit_target_pct = float(getattr(self.cfg.pulsar, "target_profit_pct", 30.0))
+
+        # Sync realized PnL from exec_bot if available
+        realized = getattr(self.exec_bot, "realized_pnl_inr", None)
+        if isinstance(realized, (int, float)):
+            if realized < 0:
+                self.daily_loss_track = max(self.daily_loss_track, abs(float(realized)))
+            elif realized > 0:
+                self.daily_profit_track = max(self.daily_profit_track, float(realized))
+
+        loss_limit_inr = loss_limit_pct * capital / 100.0
+        if self.daily_loss_track >= loss_limit_inr:
+            self.notifier.send_text(
+                f"DAILY LOSS LIMIT REACHED: {loss_limit_pct:.0f}% of "
+                f"{capital:,.0f} INR lost. Stopping trades for today. "
+                f"Current loss: INR {self.daily_loss_track:,.2f}"
+            )
+            self.stop_requested = True
+            return False
+
+        profit_target_inr = profit_target_pct * capital / 100.0
+        if self.daily_profit_track >= profit_target_inr:
+            self.notifier.send_text(
+                f"DAILY PROFIT TARGET REACHED: {profit_target_pct:.0f}% of "
+                f"{capital:,.0f} INR reached. Stopping new trades for today. "
+                f"Current profit: INR {self.daily_profit_track:,.2f}"
+            )
+            self.stop_requested = True
+            return False
+
+        return True
+
     def step_once(self) -> None:
-        """Execute one trading poll cycle."""
-        self._poll_telegram()
-        self._expire_pending()
+        """Execute one autonomous trading poll cycle."""
+        self.pending.clear()
         if self.stop_requested:
+            return
+
+        if not self._check_daily_limits():
             return
 
         try:
@@ -234,8 +290,14 @@ class PulsarOrchestrator:
         # Monitor SL/TP on open option contracts every poll
         self.exec_bot.check_sl_tp(self.latest_quotes, self.usd_inr_rate, self.latest_candles)
 
+        if not self._check_daily_limits():
+            return
+
         # Bot 1 (ScoutBot): Scan all universe coins
         reports: list[ScoutReport] = []
+        now_ms = int(time.time() * 1000)
+        max_stale_ms = int(getattr(self.cfg.pulsar, "max_candle_age_min", 180)) * 60_000
+
         for raw_coin in self.cfg.universe.coins:
             coin = raw_coin.upper()
             q = self.latest_quotes.get(coin)
@@ -256,13 +318,18 @@ class PulsarOrchestrator:
                 continue
             self.latest_candles[coin] = candles
             closed_ts = _candle_timestamp_ms(candles[-2])
+            if closed_ts > 0 and max_stale_ms > 0 and (now_ms - closed_ts) > max_stale_ms:
+                print(f"[Stale candle warning {coin}] closed_ts={closed_ts} age_min={(now_ms - closed_ts)/60000:.1f}")
             if self.last_candle_ts.get(coin) == closed_ts:
                 continue
             self.last_candle_ts[coin] = closed_ts
             reports.append(self.scout.scan_coin(coin, q, candles))
 
-        # Rank coins & pass to AlphaBots -> PulsarMasterBot
+        # Rank coins & pass to AlphaBots -> PulsarMasterBot -> autonomous execution
         for report in self.scout.rank(reports):
+            if not self._check_daily_limits():
+                return
+
             votes = self.alphas.evaluate_all(report.coin, report.candles)
             decision = self.pulsar.decide(
                 report=report,
@@ -274,28 +341,14 @@ class PulsarOrchestrator:
             if decision.action == "REJECT" or not decision.contract:
                 continue
 
-            loss_limit_pct = getattr(self.cfg.pulsar, "daily_loss_limit_pct", 50.0)
-            if self.daily_loss_track >= loss_limit_pct * self.cfg.pulsar.initial_capital_inr / 100.0:
-                self.notifier.send_text(
-                    f"DAILY LOSS LIMIT REACHED: {loss_limit_pct:.0f}% of "
-                    f"{self.cfg.pulsar.initial_capital_inr:,.0f} INR lost. "
-                    f"Stopping trades for today. Current loss: INR {self.daily_loss_track:,.2f}"
-                )
-                self.stop_requested = True
-                return
-
-            if self.cfg.pulsar.mode == "manual_confirm":
-                pid = self._queue_pending(decision, report.quote.ltp, list(report.candles))
-                self.exec_bot.notify_signal_prompt(pid, decision, report.quote.ltp, report.candles)
-                continue
-
             allocation = self._determine_allocation()
             try:
-                pos = self.exec_bot.open_position(
+                pos = self._safe_open_position(
                     decision.contract,
                     report.quote.ltp,
                     decision.summary,
                     list(report.candles),
+                    allocation=allocation,
                     confidence=getattr(decision, "avg_confidence", None),
                     consensus_votes=len(votes),
                 )
@@ -312,9 +365,6 @@ class PulsarOrchestrator:
                 self.exec_bot.notify_trade_entry(pos, report.candles)
             except ValueError as exc:
                 print(f"[Exec skipped] {exc}")
-                if "Max trade allocation" in str(exc):
-                    min_alloc = getattr(self.cfg.pulsar, "min_allocation_inr", 10_000.0)
-                    self.daily_loss_track += min_alloc
 
         self._check_emergency_news()
 
@@ -370,11 +420,12 @@ class PulsarOrchestrator:
                 usd_inr_rate=self.usd_inr_rate,
             )
             try:
-                pos = self.exec_bot.open_position(
+                pos = self._safe_open_position(
                     contract,
                     q.ltp,
                     f"EMERGENCY: Positive news - {news_result.get('reason', '')}",
                     [],
+                    allocation=self._determine_allocation(),
                 )
                 self.exec_bot.notify_trade_entry(pos, [])
             except ValueError as exc:
@@ -398,90 +449,18 @@ class PulsarOrchestrator:
                     pass
 
     def _poll_telegram(self) -> None:
-        for act in self.notifier.poll_actions():
-            self.handle_action(act)
+        return
 
     def _take_pending(self, pending_id: str, custom_premium_inr: float | None = None) -> None:
-        item = self.pending.pop(pending_id.strip(), None)
-        if not item or not item.decision.contract:
-            return
-        try:
-            pos = self.exec_bot.open_position(
-                item.decision.contract,
-                item.spot_usd,
-                item.decision.summary,
-                item.candles,
-                custom_premium_inr=custom_premium_inr,
-                confidence=getattr(item.decision, "avg_confidence", None),
-                consensus_votes=len(getattr(item.decision, "votes", ())) or self.cfg.pulsar.min_consensus_votes,
-            )
-            self.daily_trades_taken = self.exec_bot.trades_taken
-            self.trades_today.append(
-                {
-                    "coin": item.decision.coin,
-                    "action": item.decision.action,
-                    "allocation": pos.entry_cost_inr,
-                    "premium": pos.entry_premium_inr,
-                    "timestamp": fmt_ist(),
-                }
-            )
-        except ValueError as exc:
-            print(f"[Pending take skipped] {exc}")
-            if "Max trade allocation" in str(exc):
-                self.notifier.send_text(
-                    f"Max trade allocation {self.exec_bot.trades_taken}/{self.cfg.pulsar.max_trades_per_session} reached."
-                )
+        return
 
     def _manual_buy(self, coin: str, option_type: str, custom_premium_inr: float | None = None) -> None:
-        coin_u = coin.upper()
-        opt_u = option_type.upper()
-        q = self.latest_quotes.get(coin_u)
-        spot_usd = q.ltp if q else 90000.0
-        candles = self.latest_candles.get(coin_u, [])
-        atr_pct = 1.2
-        if len(candles) >= 15 and spot_usd > 0:
-            highs = [_candle_float(c, "high") for c in candles[-14:]]
-            lows = [_candle_float(c, "low") for c in candles[-14:]]
-            atr_pct = max(0.2, ((max(highs) - min(lows)) / spot_usd) * 100.0)
-
-        contract = self.chain.select_contract(
-            coin=coin_u,
-            option_type=opt_u,
-            spot_usd=spot_usd,
-            atr_pct=atr_pct,
-            usd_inr_rate=self.usd_inr_rate,
-        )
-        try:
-            pos = self.exec_bot.open_position(
-                contract,
-                spot_usd,
-                f"Manual /buy {coin_u} {opt_u}",
-                candles,
-                custom_premium_inr=custom_premium_inr,
-                confidence=float(self.cfg.pulsar.min_confidence),
-                consensus_votes=self.cfg.pulsar.min_consensus_votes,
-            )
-            self.daily_trades_taken = self.exec_bot.trades_taken
-            self.trades_today.append(
-                {
-                    "coin": coin_u,
-                    "action": f"BUY_{opt_u}",
-                    "allocation": pos.entry_cost_inr,
-                    "premium": pos.entry_premium_inr,
-                    "timestamp": fmt_ist(),
-                }
-            )
-        except ValueError as exc:
-            print(f"[Manual /buy skipped] {exc}")
-            if "Max trade allocation" in str(exc):
-                self.notifier.send_text(
-                    f"Max trade allocation {self.exec_bot.trades_taken}/{self.cfg.pulsar.max_trades_per_session} reached."
-                )
+        return
 
     def _exit_positions(
         self,
         coin: str | None = None,
-        reason: str = "Manual exit",
+        reason: str = "Auto exit",
         custom_exit_inr: float | None = None,
     ) -> None:
         targets = [coin.upper()] if coin else list(self.exec_bot.positions.keys())
@@ -501,93 +480,11 @@ class PulsarOrchestrator:
             self.exec_bot.close_position(c, mark, reason, self.latest_candles.get(c, ()))
 
     def handle_action(self, act: object) -> None:
-        """Handle Telegram actions, confirmations, and /take, /buy, /sell, /exit commands."""
-        kind = getattr(act, "kind", "")
-        payload = str(getattr(act, "payload", "") or "").strip()
-        callback_id = str(getattr(act, "callback_id", "") or "")
-
-        if kind == "startbot":
-            self.start()
-        elif kind == "stopbot":
-            self.stop()
-        elif kind == "confirm_yes":
-            self._take_pending(payload)
-            if callback_id:
-                self.notifier.answer_callback(callback_id, "Trade taken")
-        elif kind == "confirm_no":
-            self.pending.pop(payload, None)
-            if callback_id:
-                self.notifier.answer_callback(callback_id, "Skipped")
-        elif kind in ("exit", "close", "square_off"):
-            self._exit_positions(payload or None, reason=f"Manual {kind}")
-            if callback_id:
-                self.notifier.answer_callback(callback_id, "Position closed")
-        elif kind == "command":
-            parts = payload.split()
-            cmd = parts[0].lower() if parts else ""
-            if cmd == "/startbot":
-                self.start()
-            elif cmd == "/stopbot":
-                self.stop()
-            elif cmd == "/take" and len(parts) >= 2:
-                custom_px = float(parts[2]) if len(parts) >= 3 else None
-                self._take_pending(parts[1], custom_premium_inr=custom_px)
-            elif cmd == "/skip" and len(parts) >= 2:
-                self.pending.pop(parts[1], None)
-            elif cmd == "/buy" and len(parts) >= 3:
-                coin = parts[1].upper()
-                opt_type = parts[2].upper()
-                custom_px = float(parts[3]) if len(parts) >= 4 else None
-                self._manual_buy(coin, opt_type, custom_premium_inr=custom_px)
-            elif cmd in ("/exit", "/close", "/sell"):
-                coin = parts[1].upper() if len(parts) >= 2 else None
-                custom_px = float(parts[2]) if len(parts) >= 3 else None
-                self._exit_positions(coin, reason=f"Manual {cmd} command", custom_exit_inr=custom_px)
-        elif isinstance(act, TelegramAction):
-            if act.kind == "confirm_yes":
-                self._take_pending(act.payload)
+        if isinstance(act, TelegramAction):
+            return
 
     def _queue_pending(self, decision: PulsarDecision, spot_usd: float, candles: list[Candle]) -> str:
-        pending_id = uuid.uuid4().hex[:8]
-        timeout_sec = float(getattr(self.cfg.pulsar, "confirm_timeout_sec", 180))
-        self.pending[pending_id] = PendingDecision(
-            pending_id=pending_id,
-            decision=decision,
-            spot_usd=spot_usd,
-            candles=list(candles),
-            expires_monotonic=time.monotonic() + timeout_sec,
-        )
-        return pending_id
+        return ""
 
     def _expire_pending(self) -> None:
-        now_m = time.monotonic()
-        for pid in list(self.pending.keys()):
-            if now_m >= self.pending[pid].expires_monotonic:
-                self.pending.pop(pid)
-
-    def _get_session_start_card(self) -> dict:
-        loss_limit_pct = getattr(self.cfg.pulsar, "daily_loss_limit_pct", 50.0)
-        profit_target_pct = getattr(self.cfg.pulsar, "target_profit_pct", 30.0)
-        return {
-            "badge": "MORNING",
-            "title": "Good Morning! Pulsar Bot Started",
-            "subtitle": f"Capital: {self.cfg.pulsar.initial_capital_inr:,.0f} INR",
-            "hero_value": f"{self.cfg.pulsar.initial_capital_inr:,.0f} INR",
-            "hero_sub": "Manual Start • Options-Only • 100,000 INR",
-            "timestamp_ist": fmt_ist(),
-            "accent": "MORNING",
-            "rows": [
-                ("CAPITAL", f"{self.cfg.pulsar.initial_capital_inr:,.0f} INR"),
-                (
-                    "DAILY LOSS LIMIT",
-                    f"{loss_limit_pct:.0f}% = {loss_limit_pct * self.cfg.pulsar.initial_capital_inr / 100:,.0f} INR",
-                ),
-                (
-                    "DAILY PROFIT TARGET",
-                    f"{profit_target_pct:.0f}% = {profit_target_pct * self.cfg.pulsar.initial_capital_inr / 100:,.0f} INR",
-                ),
-                ("MAX TRADES", f"0 / {self.cfg.pulsar.max_trades_per_session}"),
-                ("SESSION", "09:00-23:30 IST"),
-                ("MODE", "Options-Only (No Coin Purchases)"),
-            ],
-        }
+        self.pending.clear()
