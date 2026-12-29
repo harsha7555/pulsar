@@ -129,6 +129,13 @@ class PulsarOrchestrator:
         self.daily_profit_track: float = 0.0
         self.trades_today: list[dict] = []
 
+    def _safe_notify(self, message: str) -> None:
+        try:
+            if hasattr(self.notifier, "send_text"):
+                self.notifier.send_text(message)
+        except Exception as exc:
+            print(f"[Telegram notify error] {exc}")
+
     def _get_exec_trades_taken(self) -> int:
         val = getattr(self.exec_bot, "trades_taken", 0)
         try:
@@ -184,13 +191,13 @@ class PulsarOrchestrator:
         self.trades_today = []
         if hasattr(self.exec_bot, "reset_session"):
             self.exec_bot.reset_session(self.cfg.pulsar.initial_capital_inr)
-        self.notifier.send_text(
+        self._safe_notify(
             f"Good Morning! Pulsar Bot Started (AUTO) — Session ID: {self.session_id}"
         )
 
     def stop(self) -> None:
         self.stop_requested = True
-        self.notifier.send_text("Pulsar Bot Stopped")
+        self._safe_notify("Pulsar Bot Stopped")
 
     def run(self) -> None:
         start_lbl = fmt_ist(self.window.start_dt, "%H:%M:%S IST")
@@ -252,7 +259,7 @@ class PulsarOrchestrator:
 
         loss_limit_inr = loss_limit_pct * capital / 100.0
         if self.daily_loss_track >= loss_limit_inr:
-            self.notifier.send_text(
+            self._safe_notify(
                 f"DAILY LOSS LIMIT REACHED: {loss_limit_pct:.0f}% of {capital:,.0f} INR lost."
             )
             self.stop_requested = True
@@ -260,7 +267,7 @@ class PulsarOrchestrator:
 
         profit_target_inr = profit_target_pct * capital / 100.0
         if self.daily_profit_track >= profit_target_inr:
-            self.notifier.send_text(
+            self._safe_notify(
                 f"DAILY PROFIT TARGET REACHED: {profit_target_pct:.0f}% of {capital:,.0f} INR reached."
             )
             self.stop_requested = True
@@ -418,6 +425,9 @@ class PulsarOrchestrator:
                         min(sl_price, close_price) if close_price > 0 else sl_price,
                         f"EMERGENCY: Negative news - {news_result.get('reason', '')}",
                     )
+                    self._safe_notify(
+                        f"EMERGENCY SQUARE-OFF: {coin_pos} closed with 25% stop-loss on negative news"
+                    )
                 except ValueError:
                     pass
 
@@ -550,7 +560,10 @@ class PulsarOrchestrator:
                     default_coin = self.cfg.universe.coins[0] if self.cfg.universe.coins else "BTC"
                     self._manual_buy(default_coin, "CE")
             if callback_id and hasattr(self.notifier, "answer_callback"):
-                self.notifier.answer_callback(callback_id, "Trade confirmed")
+                try:
+                    self.notifier.answer_callback(callback_id, "Trade confirmed")
+                except Exception as exc:
+                    print(f"[Telegram callback error] {exc}")
             return
 
         if kind in ("confirm_no", "skip", "reject", "decline", "no", "cancel"):
@@ -560,7 +573,10 @@ class PulsarOrchestrator:
             elif not payload:
                 self.pending.clear()
             if callback_id and hasattr(self.notifier, "answer_callback"):
-                self.notifier.answer_callback(callback_id, "Skipped")
+                try:
+                    self.notifier.answer_callback(callback_id, "Skipped")
+                except Exception as exc:
+                    print(f"[Telegram callback error] {exc}")
             return
 
         if kind in ("command", "cmd") or payload.startswith("/"):
