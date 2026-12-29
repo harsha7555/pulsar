@@ -484,7 +484,15 @@ class PulsarOrchestrator:
             return
 
     def _queue_pending(self, decision: PulsarDecision, spot_usd: float, candles: list[Candle]) -> str:
-        return ""
+        pending_id = uuid.uuid4().hex[:8]
+        self.pending[pending_id] = PendingDecision(
+            pending_id=pending_id,
+            decision=decision,
+            spot_usd=spot_usd,
+            candles=list(candles),
+            expires_monotonic=time.monotonic() + 300.0,
+        )
+        return pending_id
 
     def _expire_pending(self) -> None:
         self.pending.clear()
