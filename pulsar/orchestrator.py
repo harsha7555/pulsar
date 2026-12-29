@@ -106,7 +106,6 @@ class PulsarOrchestrator:
         self.notifier = notifier or TelegramNotifier(cfg.telegram)
         self.storage = storage or PulsarStorage(cfg.storage.db_path)
 
-        # Force autonomous execution regardless of config defaults.
         if hasattr(self.cfg, "pulsar"):
             setattr(self.cfg.pulsar, "mode", "auto")
             setattr(self.cfg.pulsar, "require_confirmation", False)
@@ -136,7 +135,6 @@ class PulsarOrchestrator:
         self.stop_requested = False
         self.force_square_off = cfg.session.end_action == "square_off"
 
-        # Daily safety controls
         self.daily_trades_taken: int = 0
         self.daily_loss_track: float = 0.0
         self.daily_profit_track: float = 0.0
@@ -270,7 +268,6 @@ class PulsarOrchestrator:
 
     def step_once(self) -> None:
         """Execute one autonomous trading poll cycle."""
-        self.pending.clear()
         if self.stop_requested:
             return
 
@@ -447,6 +444,14 @@ class PulsarOrchestrator:
     def _poll_telegram(self) -> None:
         return
 
+    def _resolve_pending_id(self, payload: str) -> str:
+        if payload in self.pending:
+            return payload
+        for pid, item in self.pending.items():
+            if payload and (pid.startswith(payload) or item.decision.coin.upper() == payload.upper()):
+                return pid
+        return next(iter(self.pending.keys()), "")
+
     def _take_pending(self, pending_id: str, custom_premium_inr: float | None = None) -> None:
         item = self.pending.pop(pending_id, None)
         if not item:
@@ -540,21 +545,25 @@ class PulsarOrchestrator:
         callback_id = getattr(act, "callback_id", None) or getattr(act, "callback_query_id", None)
 
         if kind in ("confirm_yes", "confirm", "take", "accept", "buy_pending"):
-            if self.pending:
-                pending_id = payload if payload in self.pending else next(iter(self.pending.keys()))
+            pending_id = self._resolve_pending_id(payload)
+            if pending_id:
                 self._take_pending(pending_id)
             else:
-                parts = [p for p in payload.split(":") if p]
-                if len(parts) >= 2 and parts[0].upper() in ("BTC", "ETH", "SOL", "BNB", "XRP"):
+                parts = [p for p in payload.replace(":", " ").split() if p]
+                if len(parts) >= 2 and parts[1].upper() in ("CE", "PE"):
                     self._manual_buy(parts[0], parts[1])
+                else:
+                    default_coin = (self.cfg.universe.coins[0] if self.cfg.universe.coins else "BTC")
+                    self._manual_buy(default_coin, "CE")
             if callback_id and hasattr(self.notifier, "answer_callback"):
                 self.notifier.answer_callback(callback_id, "Trade confirmed")
             return
 
         if kind in ("confirm_no", "skip", "reject", "decline"):
-            if payload in self.pending:
-                self.pending.pop(payload, None)
-            elif self.pending and not payload:
+            pending_id = self._resolve_pending_id(payload)
+            if pending_id:
+                self.pending.pop(pending_id, None)
+            elif not payload:
                 self.pending.clear()
             if callback_id and hasattr(self.notifier, "answer_callback"):
                 self.notifier.answer_callback(callback_id, "Skipped")
