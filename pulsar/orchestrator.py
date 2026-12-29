@@ -528,8 +528,24 @@ class PulsarOrchestrator:
             self.exec_bot.close_position(c, mark, reason, self.latest_candles.get(c, ()))
 
     def handle_action(self, act: object) -> None:
-        if isinstance(act, TelegramAction):
+        if not isinstance(act, TelegramAction):
             return
+        kind = str(getattr(act, "kind", "") or getattr(act, "action", "")).upper()
+        pending_id = getattr(act, "pending_id", None) or getattr(act, "ref_id", None)
+        coin = getattr(act, "coin", None)
+        option_type = getattr(act, "option_type", None) or getattr(act, "side", None)
+        custom_price = getattr(act, "price_inr", None) or getattr(act, "premium_inr", None)
+
+        if kind in ("CONFIRM", "TAKE", "ACCEPT", "BUY_PENDING") and pending_id:
+            self._take_pending(str(pending_id), custom_price)
+        elif kind in ("SKIP", "REJECT", "DECLINE") and pending_id:
+            self.pending.pop(str(pending_id), None)
+        elif kind in ("BUY", "MANUAL_BUY") and coin and option_type:
+            self._manual_buy(str(coin), str(option_type), custom_price)
+        elif kind in ("EXIT", "SELL", "CLOSE", "SQUARE_OFF"):
+            self._exit_positions(str(coin) if coin else None, f"Manual exit ({kind})", custom_price)
+        elif kind == "STOP":
+            self.stop_requested = True
 
     def _queue_pending(self, decision: PulsarDecision, spot_usd: float, candles: list[Candle]) -> str:
         pending_id = uuid.uuid4().hex[:8]
