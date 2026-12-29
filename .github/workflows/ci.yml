@@ -71,7 +71,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Run Pulsar paper trading bot
+      - name: Run Pulsar paper trading bot (AUTO)
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_GROUP_ID: ${{ secrets.TELEGRAM_GROUP_ID }}
@@ -89,6 +89,7 @@ jobs:
           import time
           import requests
 
+          # Support both repo-root pulsar/ and nested pulsar/pulsar/ layouts
           for candidate in (".", "pulsar"):
               if os.path.isdir(os.path.join(candidate, "pulsar")) and candidate not in sys.path:
                   sys.path.insert(0, candidate)
@@ -105,6 +106,11 @@ jobs:
           api_secret = (os.environ.get("COINDCX_API_SECRET") or os.environ.get("COINDCX_SECRET") or "").strip()
 
           cfg = PulsarConfig()
+          if getattr(cfg, "pulsar", None) is not None:
+              setattr(cfg.pulsar, "mode", "auto")
+              setattr(cfg.pulsar, "require_confirmation", False)
+              setattr(cfg.pulsar, "manual_confirm", False)
+
           tg = getattr(cfg, "telegram", None)
           if tg is not None:
               if token:
@@ -183,7 +189,7 @@ jobs:
                           return _inner
                       setattr(client, attr, _wrap(fn))
 
-          for attr in ("client", "coindcx", "exchange", "market_data", "data_client"):
+          for attr in ("client", "coindcx", "exchange", "market_data", "data_client", "feed"):
               _patch_client_candles(getattr(orch, attr, None))
 
           mode = os.environ.get("RUN_MODE", "once").strip()
@@ -205,7 +211,9 @@ jobs:
           def run_cycle() -> bool:
               for attr in ("candles", "latest_candles", "_candles"):
                   if hasattr(orch, attr):
-                      setattr(orch, attr, _normalize_candles(getattr(orch, attr)))
+                      val = getattr(orch, attr)
+                      if isinstance(val, list):
+                          setattr(orch, attr, _normalize_candles(val))
               for name in ("step_once", "run_once", "tick", "cycle"):
                   fn = getattr(orch, name, None)
                   if callable(fn):
@@ -219,7 +227,7 @@ jobs:
           else:
               session_id = getattr(orch, "session_id", "pulsar-session")
               deadline = time.monotonic() + (loop_minutes * 60)
-              ping(f"Pulsar loop started ({loop_minutes}m) — Session {session_id}")
+              ping(f"Pulsar AUTO loop started ({loop_minutes}m) — Session {session_id}")
               while time.monotonic() < deadline and not getattr(orch, "stop_requested", False):
                   has_step = run_cycle()
                   if not has_step:
@@ -228,5 +236,5 @@ jobs:
                   if rem <= 0:
                       break
                   time.sleep(min(poll_seconds, rem))
-              ping(f"Pulsar loop finished — Session {session_id}")
+              ping(f"Pulsar AUTO loop finished — Session {session_id}")
           EOF
