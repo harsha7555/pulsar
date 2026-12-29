@@ -89,7 +89,6 @@ jobs:
           import time
           import requests
 
-          # Support both repo-root pulsar/ and nested pulsar/pulsar/ layouts
           for candidate in (".", "pulsar"):
               if os.path.isdir(os.path.join(candidate, "pulsar")) and candidate not in sys.path:
                   sys.path.insert(0, candidate)
@@ -136,6 +135,57 @@ jobs:
           ]
           orch = PulsarOrchestrator() if not params else PulsarOrchestrator(cfg)
 
+          class _CandleRecord(dict):
+              def __getattr__(self, name: str):
+                  if name in self:
+                      return self[name]
+                  if name == "timestamp_ms":
+                      for k in ("timestamp_ms", "ts_ms", "time", "t", "timestamp"):
+                          if k in self:
+                              return self[k]
+                      return 0
+                  raise AttributeError(name)
+
+          def _normalize_candles(candles):
+              if not isinstance(candles, list):
+                  return candles
+              out = []
+              for c in candles:
+                  if isinstance(c, dict) and not isinstance(c, _CandleRecord):
+                      rec = _CandleRecord(c)
+                      if "timestamp_ms" not in rec:
+                          for k in ("ts_ms", "time", "t", "timestamp"):
+                              if k in rec:
+                                  rec["timestamp_ms"] = rec[k]
+                                  break
+                      out.append(rec)
+                  else:
+                      out.append(c)
+              return out
+
+          def _patch_client_candles(client):
+              if client is None:
+                  return
+              for attr in ("get_candles", "fetch_candles", "candles", "get_klines"):
+                  fn = getattr(client, attr, None)
+                  if callable(fn) and not getattr(fn, "_pulsar_patched", False):
+                      def _wrap(orig_fn):
+                          def _inner(*args, **kwargs):
+                              res = orig_fn(*args, **kwargs)
+                              if isinstance(res, list):
+                                  return _normalize_candles(res)
+                              if isinstance(res, dict):
+                                  for key in ("candles", "data", "result"):
+                                      if isinstance(res.get(key), list):
+                                          res[key] = _normalize_candles(res[key])
+                              return res
+                          _inner._pulsar_patched = True
+                          return _inner
+                      setattr(client, attr, _wrap(fn))
+
+          for attr in ("client", "coindcx", "exchange", "market_data", "data_client"):
+              _patch_client_candles(getattr(orch, attr, None))
+
           mode = os.environ.get("RUN_MODE", "once").strip()
           loop_minutes = max(0, int(os.environ.get("LOOP_MINUTES", "12") or "12"))
           poll_seconds = max(5, int(os.environ.get("POLL_SECONDS", "60") or "60"))
@@ -153,6 +203,9 @@ jobs:
                       print(f"[TELEGRAM] ERROR -> {exc}")
 
           def run_cycle() -> bool:
+              for attr in ("candles", "latest_candles", "_candles"):
+                  if hasattr(orch, attr):
+                      setattr(orch, attr, _normalize_candles(getattr(orch, attr)))
               for name in ("step_once", "run_once", "tick", "cycle"):
                   fn = getattr(orch, name, None)
                   if callable(fn):
