@@ -23,7 +23,7 @@ on:
         default: "60"
 
 concurrency:
-  group: pulsar-${{ github.event_name }}-${{ github.ref }}
+  group: pulsar-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -82,8 +82,98 @@ jobs:
           LOOP_MINUTES: ${{ github.event.inputs.loop_minutes || '12' }}
           POLL_SECONDS: ${{ github.event.inputs.poll_seconds || '60' }}
         run: |
-          if [ "$RUN_MODE" = "loop" ]; then
-            python -m pulsar.run_bot --loop-minutes "$LOOP_MINUTES" --poll-seconds "$POLL_SECONDS"
-          else
-            python -m pulsar.run_bot --once
-          fi
+          python - <<'EOF'
+          import inspect
+          import os
+          import sys
+          import time
+          import requests
+
+          # Support both repo-root pulsar/ and nested pulsar/pulsar/ layouts
+          for candidate in (".", "pulsar"):
+              if os.path.isdir(os.path.join(candidate, "pulsar")) and candidate not in sys.path:
+                  sys.path.insert(0, candidate)
+
+          from pulsar.config import PulsarConfig
+          from pulsar.orchestrator import PulsarOrchestrator
+
+          token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+          group_id = os.environ.get("TELEGRAM_GROUP_ID", "").strip()
+          chat_id = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+          target = group_id or chat_id
+
+          api_key = (os.environ.get("COINDCX_API_KEY") or os.environ.get("COINDCX_KEY") or "").strip()
+          api_secret = (os.environ.get("COINDCX_API_SECRET") or os.environ.get("COINDCX_SECRET") or "").strip()
+
+          cfg = PulsarConfig()
+          tg = getattr(cfg, "telegram", None)
+          if tg is not None:
+              if token:
+                  for attr in ("bot_token", "token"):
+                      if hasattr(tg, attr):
+                          setattr(tg, attr, token)
+                  if hasattr(tg, "enabled"):
+                      setattr(tg, "enabled", True)
+              if target:
+                  for attr in ("channel_id", "group_id"):
+                      if hasattr(tg, attr):
+                          setattr(tg, attr, group_id or target)
+                  if hasattr(tg, "chat_id") and not getattr(tg, "chat_id", None):
+                      setattr(tg, "chat_id", target)
+
+          for obj in (cfg, getattr(cfg, "coindcx", None), getattr(cfg, "exchange", None)):
+              if obj is None:
+                  continue
+              if api_key and hasattr(obj, "api_key"):
+                  setattr(obj, "api_key", api_key)
+              if api_secret and hasattr(obj, "api_secret"):
+                  setattr(obj, "api_secret", api_secret)
+
+          sig = inspect.signature(PulsarOrchestrator)
+          params = [
+              p for p in sig.parameters.values()
+              if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)
+          ]
+          orch = PulsarOrchestrator() if not params else PulsarOrchestrator(cfg)
+
+          mode = os.environ.get("RUN_MODE", "once").strip()
+          loop_minutes = max(0, int(os.environ.get("LOOP_MINUTES", "12") or "12"))
+          poll_seconds = max(5, int(os.environ.get("POLL_SECONDS", "60") or "60"))
+
+          def ping(msg: str) -> None:
+              if token and target:
+                  try:
+                      r = requests.post(
+                          f"https://api.telegram.org/bot{token}/sendMessage",
+                          json={"chat_id": target, "text": msg},
+                          timeout=15,
+                      )
+                      print(f"[TELEGRAM] HTTP {r.status_code} -> {r.text[:180]}")
+                  except Exception as exc:
+                      print(f"[TELEGRAM] ERROR -> {exc}")
+
+          def run_cycle() -> bool:
+              for name in ("step_once", "run_once", "tick", "cycle"):
+                  fn = getattr(orch, name, None)
+                  if callable(fn):
+                      fn()
+                      return True
+              orch.run()
+              return False
+
+          if mode != "loop" or loop_minutes == 0:
+              run_cycle()
+          else:
+              session_id = getattr(orch, "session_id", "pulsar-session")
+              deadline = time.monotonic() + (loop_minutes * 60)
+              ping(f"Pulsar loop started ({loop_minutes}m) — Session {session_id}")
+              while time.monotonic() < deadline and not getattr(orch, "stop_requested", False):
+                  has_step = run_cycle()
+                  if not has_step:
+                      break
+                  rem = deadline - time.monotonic()
+                  if rem <= 0:
+                      break
+                  time.sleep(min(poll_seconds, rem))
+              ping(f"Pulsar loop finished — Session {session_id}")
+          EOF
