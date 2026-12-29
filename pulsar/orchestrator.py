@@ -348,6 +348,18 @@ class PulsarOrchestrator:
         elif hasattr(act, "kind") and act.kind == "stopbot":
             self.stop()
 
+    def _queue_pending(self, decision: PulsarDecision, spot_usd: float, candles: list[Candle]) -> str:
+        pending_id = uuid.uuid4().hex[:8]
+        timeout_sec = float(getattr(self.cfg.pulsar, "confirm_timeout_sec", 180))
+        self.pending[pending_id] = PendingDecision(
+            pending_id=pending_id,
+            decision=decision,
+            spot_usd=spot_usd,
+            candles=list(candles),
+            expires_monotonic=time.monotonic() + timeout_sec,
+        )
+        return pending_id
+
     def _expire_pending(self) -> None:
         now_m = time.monotonic()
         for pid in list(self.pending.keys()):
