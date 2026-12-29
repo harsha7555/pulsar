@@ -17,7 +17,7 @@ from .coindcx_feed import CoinDCXFeed, UnderlyingQuote
 from .config import PulsarConfig
 from .indicators import Candle
 from .storage import PulsarStorage
-from .telegram_notifier import TelegramNotifier
+from .telegram_notifier import TelegramAction, TelegramNotifier
 
 
 @dataclass
@@ -229,6 +229,11 @@ class PulsarOrchestrator:
                 self.stop_requested = True
                 return
 
+            if self.cfg.pulsar.mode == "manual_confirm":
+                pid = self._queue_pending(decision, report.quote.ltp, list(report.candles))
+                self.exec_bot.notify_signal_prompt(pid, decision, report.quote.ltp, report.candles)
+                continue
+
             allocation = self._determine_allocation()
             try:
                 pos = self.exec_bot.open_position(
@@ -341,12 +346,77 @@ class PulsarOrchestrator:
         for act in self.notifier.poll_actions():
             self.handle_action(act)
 
+    def _take_pending(self, pending_id: str, custom_premium_inr: float | None = None) -> None:
+        item = self.pending.pop(pending_id.strip(), None)
+        if not item or not item.decision.contract:
+            return
+        try:
+            pos = self.exec_bot.open_position(
+                item.decision.contract,
+                item.spot_usd,
+                item.decision.summary,
+                item.candles,
+                custom_premium_inr=custom_premium_inr,
+                confidence=getattr(item.decision, "avg_confidence", None),
+                consensus_votes=len(getattr(item.decision, "votes", ())) or self.cfg.pulsar.min_consensus_votes,
+            )
+            self.daily_trades_taken += 1
+            self.trades_today.append(
+                {
+                    "coin": item.decision.coin,
+                    "action": item.decision.action,
+                    "allocation": pos.entry_cost_inr,
+                    "premium": pos.entry_premium_inr,
+                    "timestamp": fmt_ist(),
+                }
+            )
+        except ValueError as exc:
+            print(f"[Pending take skipped] {exc}")
+
     def handle_action(self, act: object) -> None:
-        """Handle Telegram actions - only /startbot and /stopbot."""
-        if hasattr(act, "kind") and act.kind == "startbot":
+        """Handle Telegram actions, confirmations, and /take or /skip commands."""
+        kind = getattr(act, "kind", "")
+        payload = str(getattr(act, "payload", "") or "").strip()
+        callback_id = str(getattr(act, "callback_id", "") or "")
+
+        if kind == "startbot":
             self.start()
-        elif hasattr(act, "kind") and act.kind == "stopbot":
+        elif kind == "stopbot":
             self.stop()
+        elif kind == "confirm_yes":
+            self._take_pending(payload)
+            if callback_id:
+                self.notifier.answer_callback(callback_id, "Trade taken")
+        elif kind == "confirm_no":
+            self.pending.pop(payload, None)
+            if callback_id:
+                self.notifier.answer_callback(callback_id, "Skipped")
+        elif kind == "command":
+            parts = payload.split()
+            cmd = parts[0].lower() if parts else ""
+            if cmd == "/startbot":
+                self.start()
+            elif cmd == "/stopbot":
+                self.stop()
+            elif cmd == "/take" and len(parts) >= 2:
+                custom_px = float(parts[2]) if len(parts) >= 3 else None
+                self._take_pending(parts[1], custom_premium_inr=custom_px)
+            elif cmd == "/skip" and len(parts) >= 2:
+                self.pending.pop(parts[1], None)
+            elif cmd == "/exit" and len(parts) >= 2:
+                coin = parts[1].upper()
+                pos = self.exec_bot.positions.get(coin)
+                if pos:
+                    q = self.latest_quotes.get(coin)
+                    mark = (
+                        self.exec_bot.current_premium_inr(pos, q.ltp, self.usd_inr_rate)
+                        if q
+                        else pos.entry_premium_inr
+                    )
+                    self.exec_bot.close_position(coin, mark, "Manual /exit command", self.latest_candles.get(coin, ()))
+        elif isinstance(act, TelegramAction):
+            if act.kind == "confirm_yes":
+                self._take_pending(act.payload)
 
     def _queue_pending(self, decision: PulsarDecision, spot_usd: float, candles: list[Candle]) -> str:
         pending_id = uuid.uuid4().hex[:8]
