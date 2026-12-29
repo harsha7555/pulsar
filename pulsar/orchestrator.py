@@ -5,9 +5,9 @@ from __future__ import annotations
 import time
 import uuid
 from dataclasses import dataclass
-from typing import Callable, Optional
+from typing import Callable
 
-from .bots.alpha_bots import AlphaBotSuite, AlphaVote
+from .bots.alpha_bots import AlphaBotSuite
 from .bots.chain_bot import ChainBot
 from .bots.exec_reporter_bot import ExecReporterBot
 from .bots.pulsar_core import PulsarDecision, PulsarMasterBot
@@ -54,9 +54,10 @@ class PulsarOrchestrator:
         sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
         self.cfg = cfg
+        self.sleep_fn = sleep_fn
         self.feed = feed or CoinDCXFeed(
-            api_key=cfg.telegram.bot_token,  # Using bot token as API key placeholder
-            api_secret=cfg.telegram.channel_id  # Using chat ID as API secret placeholder
+            api_key=cfg.telegram.bot_token,
+            api_secret=cfg.telegram.channel_id,
         )
         self.notifier = notifier or TelegramNotifier(cfg.telegram)
         self.storage = storage or PulsarStorage(cfg.storage.db_path)
@@ -93,27 +94,21 @@ class PulsarOrchestrator:
 
     def start(self) -> None:
         """Manual start - called via Telegram /startbot command."""
-        # Reset daily controls
         self.daily_trades_taken = 0
         self.daily_loss_track = 0.0
         self.daily_profit_track = 0.0
         self.trades_today = []
-        self.exec_bot.reset_session(self.cfg.pulsar.initial_capital_inr)
-        self.notifier.send_png(
-            "session_start",
-            card_data=self._get_session_start_card(),
-            caption="Good Morning! Pulsar Bot Started",
+        if hasattr(self.exec_bot, "reset_session"):
+            self.exec_bot.reset_session(self.cfg.pulsar.initial_capital_inr)
+        self.notifier.send_text(
+            f"Good Morning! Pulsar Bot Started — Session ID: {self.session_id}"
         )
         print(f"Pulsar Bot Started - Session ID: {self.session_id}")
 
     def stop(self) -> None:
         """Manual stop via Telegram /stopbot command."""
         self.stop_requested = True
-        self.notifier.send_png(
-            "session_stop",
-            card_data=self._get_session_end_card(),
-            caption="Pulsar Bot Stopped by User",
-        )
+        self.notifier.send_text("Pulsar Bot Stopped by User")
         print("Pulsar Bot Stopped by User")
 
     def run(self) -> None:
@@ -130,19 +125,21 @@ class PulsarOrchestrator:
             while not self.stop_requested and self.window.state() == "WAITING":
                 self._poll_telegram()
                 sleep_duration = min(1.0, self.window.seconds_until_start())
-                time.sleep(sleep_duration)
+                self.sleep_fn(sleep_duration)
 
         if self.stop_requested:
             self.exec_bot.finalize(
-                self.latest_quotes, self.usd_inr_rate,
-                self.latest_candles, self.force_square_off,
-                "Manual stop before start"
+                self.latest_quotes,
+                self.usd_inr_rate,
+                self.latest_candles,
+                self.force_square_off,
+                "Manual stop before start",
             )
             return
 
         self.exec_bot.notify_started(start_lbl, end_lbl)
         last_status = time.monotonic()
-        status_every = max(60, self.cfg.pulsar.status_interval_min * 60)
+        status_every = max(60, self.cfg.session.status_interval_min * 60)
 
         try:
             while not self.stop_requested and self.window.state() == "ACTIVE":
@@ -151,14 +148,17 @@ class PulsarOrchestrator:
                 if time.monotonic() - last_status >= status_every:
                     self.exec_bot.notify_status(self.latest_quotes, self.usd_inr_rate)
                     last_status = time.monotonic()
-                time.sleep(max(0.5, self.cfg.universe.poll_interval_sec - (time.monotonic() - t0)))
+                self.sleep_fn(max(0.5, self.cfg.universe.poll_interval_sec - (time.monotonic() - t0)))
         except KeyboardInterrupt:
             print("\nKeyboardInterrupt received — finalizing Pulsar session...")
 
         reason = "Manual stop" if self.stop_requested else f"IST End Time ({end_lbl})"
         self.exec_bot.finalize(
-            self.latest_quotes, self.usd_inr_rate,
-            self.latest_candles, self.force_square_off, reason
+            self.latest_quotes,
+            self.usd_inr_rate,
+            self.latest_candles,
+            self.force_square_off,
+            reason,
         )
 
     def step_once(self) -> None:
@@ -176,14 +176,9 @@ class PulsarOrchestrator:
                 self.usd_inr_rate = fx
         except Exception as exc:
             print(f"[Feed error] {exc}")
-            # Fallback to simulated data on error
-            pass
 
         # Monitor SL/TP on open option contracts every poll
         self.exec_bot.check_sl_tp(self.latest_quotes, self.usd_inr_rate, self.latest_candles)
-
-        # Dynamic allocation decision
-        allocation = self._determine_allocation()
 
         # Bot 1 (ScoutBot): Scan all universe coins
         reports: list[ScoutReport] = []
@@ -211,7 +206,7 @@ class PulsarOrchestrator:
             self.last_candle_ts[coin] = closed_ts
             reports.append(self.scout.scan_coin(coin, q, candles))
 
-        # Rank coins & pass to AlphaBots → PulsarMasterBot
+        # Rank coins & pass to AlphaBots -> PulsarMasterBot
         for report in self.scout.rank(reports):
             votes = self.alphas.evaluate_all(report.coin, report.candles)
             decision = self.pulsar.decide(
@@ -224,126 +219,89 @@ class PulsarOrchestrator:
             if decision.action == "REJECT" or not decision.contract:
                 continue
 
-            # Safety: daily loss cutoff (50%)
-            if self.daily_loss_track >= self.cfg.pulsar.daily_loss_limit_pct * self.cfg.pulsar.initial_capital_inr / 100:
+            loss_limit_pct = getattr(self.cfg.pulsar, "daily_loss_limit_pct", 50.0)
+            if self.daily_loss_track >= loss_limit_pct * self.cfg.pulsar.initial_capital_inr / 100.0:
                 self.notifier.send_text(
-                    f"DAILY LOSS LIMIT REACHED: 50% of {self.cfg.pulsar.initial_capital_inr:,.0f} INR lost. "
+                    f"DAILY LOSS LIMIT REACHED: {loss_limit_pct:.0f}% of "
+                    f"{self.cfg.pulsar.initial_capital_inr:,.0f} INR lost. "
                     f"Stopping trades for today. Current loss: INR {self.daily_loss_track:,.2f}"
                 )
                 self.stop_requested = True
                 return
 
-            # Safety: daily profit target (30%) - notify but continue
-            if self.daily_profit_track >= self.cfg.pulsar.target_profit_pct * self.cfg.pulsar.initial_capital_inr / 100:
-                pass  # Could notify but continue trading
-
-            # Dynamic allocation within 10,000-40,000 INR
             allocation = self._determine_allocation()
-
-            if decision.action == "REJECT" or not decision.contract:
-                continue
-
-            # Execute trade with dynamic allocation
             try:
-                self.exec_bot.open_position(
+                pos = self.exec_bot.open_position(
                     decision.contract,
                     report.quote.ltp,
                     decision.summary,
                     list(report.candles),
-                    allocation_inr=allocation,
+                    confidence=getattr(decision, "avg_confidence", None),
+                    consensus_votes=len(votes),
                 )
-                # Update daily tracking
                 self.daily_trades_taken += 1
-                self.trades_today.append({
-                    "coin": decision.coin,
-                    "action": decision.action,
-                    "allocation": allocation,
-                    "premium": decision.contract.premium_inr,
-                    "timestamp": fmt_ist(),
-                })
-
-                # Notify via Telegram PNG
-                self.notifier.notify_trade_entry(
-                    self.exec_bot.positions[decision.coin],
-                    report.candles,
+                self.trades_today.append(
+                    {
+                        "coin": decision.coin,
+                        "action": decision.action,
+                        "allocation": allocation,
+                        "premium": decision.contract.premium_inr,
+                        "timestamp": fmt_ist(),
+                    }
                 )
-
+                self.exec_bot.notify_trade_entry(pos, report.candles)
             except ValueError as exc:
                 print(f"[Exec skipped] {exc}")
                 if "Max trade allocation" in str(exc):
-                    self.daily_loss_track += self.cfg.pulsar.min_allocation_inr
+                    min_alloc = getattr(self.cfg.pulsar, "min_allocation_inr", 10_000.0)
+                    self.daily_loss_track += min_alloc
 
-        # Check emergency news during trading
         self._check_emergency_news()
 
     def _determine_allocation(self) -> float:
         """Determine trade allocation: 10,000-40,000 INR based on remaining capital."""
+        min_alloc = getattr(self.cfg.pulsar, "min_allocation_inr", 10_000.0)
+        max_alloc = getattr(self.cfg.pulsar, "max_allocation_inr", 40_000.0)
         remaining = self.cfg.pulsar.initial_capital_inr - self.daily_loss_track - sum(
             t.get("allocation", 0) for t in self.trades_today
         )
 
-        # Dynamic: minimum 10,000, maximum 40,000, but not exceeding remaining capital
-        allocation = max(
-            self.cfg.pulsar.min_allocation_inr,
-            min(
-                self.cfg.pulsar.max_allocation_inr,
-                remaining
-            )
-        )
+        allocation = max(min_alloc, min(max_alloc, remaining))
+        if remaining - allocation < min_alloc and self.daily_trades_taken < self.cfg.pulsar.max_trades_per_session:
+            allocation = remaining - min_alloc + min_alloc
 
-        # Ensure we don't allocate more than remaining for this trade
-        # and leave enough for at least one more trade
-        min_remaining = self.cfg.pulsar.min_allocation_inr
-        if remaining - allocation < min_remaining and self.daily_trades_taken < self.cfg.pulsar.max_trades_per_session:
-            allocation = remaining - min_remaining + self.cfg.pulsar.min_allocation_inr
-
-        # Cap at max trades remaining
-        trades_remaining = self.cfg.pulsar.max_trades_per_session - self.daily_trades_taken
-        if trades_remaining > 0:
-            max_per_trade_remaining = self.cfg.pulsar.max_allocation_inr
-            if allocation > max_per_trade_remaining:
-                allocation = max_per_trade_remaining
-
-        return round(allocation, 0)
+        return round(max(0.0, min(allocation, max_alloc)), 0)
 
     def _check_emergency_news(self) -> None:
         """Check for emergency news and take action."""
-        # News only during trading hours (09:00-23:30 IST)
-        current_ist = fmt_ist()
-        hour_min = fmt_ist("%H:%M")
+        news_cfg = getattr(self.cfg, "news", None)
+        if not news_cfg:
+            return
 
-        # Check if within news fetching hours
-        in_news_hours = any(
-            start <= hour_min <= end
-            for start, end in self.cfg.news.fetch_hours_ist
-        )
-
+        hour_min = fmt_ist(None, "%H:%M")
+        fetch_hours = getattr(news_cfg, "fetch_hours_ist", ())
+        in_news_hours = any(start <= hour_min <= end for start, end in fetch_hours)
         if not in_news_hours:
             return
 
-        # Fetch and analyze news
         from .news_bot import NewsBot
+
         news_bot = NewsBot(self.cfg)
         news_result = news_bot.fetch_and_analyze(
             self.cfg.universe.coins,
             hour_min,
-            self.latest_quotes
+            self.latest_quotes,
         )
-
         if not news_result:
             return
 
-        # Handle based on news category
-        category = news_result["category"]
-        coin = news_result["coin"]
+        category = news_result.get("category")
+        coin = str(news_result.get("coin", "")).upper()
 
-        if category == "positive" and self.cfg.news.positive_buy_ce:
-            # Emergency Bot: Buy CE option
+        if category == "positive" and getattr(news_cfg, "positive_buy_ce", False):
             q = self.latest_quotes.get(coin)
             if not q:
                 return
-
-            # Select contract for CE
             contract = self.chain.select_contract(
                 coin=coin,
                 option_type="CE",
@@ -351,36 +309,27 @@ class PulsarOrchestrator:
                 atr_pct=2.0,
                 usd_inr_rate=self.usd_inr_rate,
             )
-
-            # Dynamic allocation
-            allocation = self._determine_allocation()
-
             try:
-                self.exec_bot.open_position(
+                pos = self.exec_bot.open_position(
                     contract,
                     q.ltp,
-                    f"EMERGENCY: Positive news - {news_result['reason']}",
+                    f"EMERGENCY: Positive news - {news_result.get('reason', '')}",
                     [],
-                    allocation_inr=allocation,
                 )
-                self.notifier.notify_trade_entry(
-                    self.exec_bot.positions[coin],
-                    [],
-                    caption=f"EMERGENCY BUY: {coin} CE on positive news - {news_result['reason']}"
-                )
+                self.exec_bot.notify_trade_entry(pos, [])
             except ValueError as exc:
                 print(f"[Emergency trade skipped] {exc}")
 
-        elif category == "negative" and self.cfg.news.negative_square_off_25sl:
-            # Force square-off all positions with 25% stop-loss
+        elif category == "negative" and getattr(news_cfg, "negative_square_off_25sl", False):
             for coin_pos in list(self.exec_bot.positions.keys()):
                 try:
-                    close_price = self.latest_quotes.get(coin_pos, type('q', object).ltp).ltp if self.latest_quotes else 0
+                    q = self.latest_quotes.get(coin_pos)
+                    close_price = q.ltp if q else 0.0
                     sl_price = self.exec_bot.positions[coin_pos].entry_premium_inr * 0.75
                     self.exec_bot.close_position(
                         coin_pos,
-                        min(sl_price, close_price),
-                        f"EMERGENCY: Negative news - {news_result['reason']}"
+                        min(sl_price, close_price) if close_price > 0 else sl_price,
+                        f"EMERGENCY: Negative news - {news_result.get('reason', '')}",
                     )
                     self.notifier.send_text(
                         f"EMERGENCY SQUARE-OFF: {coin_pos} closed with 25% stop-loss on negative news"
@@ -388,21 +337,16 @@ class PulsarOrchestrator:
                 except ValueError:
                     pass
 
-        elif category == "neutral":
-            # No trade changes - continue normal AlphaBot flow
-            pass
-
     def _poll_telegram(self) -> None:
         for act in self.notifier.poll_actions():
             self.handle_action(act)
 
     def handle_action(self, act: object) -> None:
         """Handle Telegram actions - only /startbot and /stopbot."""
-        if hasattr(act, 'kind') and act.kind == "startbot":
+        if hasattr(act, "kind") and act.kind == "startbot":
             self.start()
-        elif hasattr(act, 'kind') and act.kind == "stopbot":
+        elif hasattr(act, "kind") and act.kind == "stopbot":
             self.stop()
-        # Ignore other actions since Telegram is notifications only
 
     def _expire_pending(self) -> None:
         now_m = time.monotonic()
@@ -411,8 +355,8 @@ class PulsarOrchestrator:
                 self.pending.pop(pid)
 
     def _get_session_start_card(self) -> dict:
-        from ..png_card import CardData
-
+        loss_limit_pct = getattr(self.cfg.pulsar, "daily_loss_limit_pct", 50.0)
+        profit_target_pct = getattr(self.cfg.pulsar, "target_profit_pct", 30.0)
         return {
             "badge": "MORNING",
             "title": "Good Morning! Pulsar Bot Started",
@@ -423,10 +367,16 @@ class PulsarOrchestrator:
             "accent": "MORNING",
             "rows": [
                 ("CAPITAL", f"{self.cfg.pulsar.initial_capital_inr:,.0f} INR"),
-                ("DAILY LOSS LIMIT", f"50% = {self.cfg.pulsar.daily_loss_limit_pct*self.cfg.pulsar.initial_capital_inr/100:,.0f} INR"),
-                ("DAILY PROFIT TARGET", f"30% = {self.cfg.pulsar.target_profit_pct*self.cfg.pulsar.initial_capital_inr/100:,.0f} INR"),
+                (
+                    "DAILY LOSS LIMIT",
+                    f"{loss_limit_pct:.0f}% = {loss_limit_pct * self.cfg.pulsar.initial_capital_inr / 100:,.0f} INR",
+                ),
+                (
+                    "DAILY PROFIT TARGET",
+                    f"{profit_target_pct:.0f}% = {profit_target_pct * self.cfg.pulsar.initial_capital_inr / 100:,.0f} INR",
+                ),
                 ("MAX TRADES", f"0 / {self.cfg.pulsar.max_trades_per_session}"),
                 ("SESSION", "09:00-23:30 IST"),
                 ("MODE", "Options-Only (No Coin Purchases)"),
             ],
-        )
+        }
