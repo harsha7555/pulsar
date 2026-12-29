@@ -1,4 +1,3 @@
-
 """Configuration models and JSON/.env loader for Pulsar Bot."""
 
 from __future__ import annotations
@@ -43,7 +42,7 @@ class DecisionConfig:
     max_trades_per_session: int = 10
     max_open_positions: int = 3
     initial_capital_inr: float = 100_000.0
-    allocation_per_trade_inr: float = 50_000.0
+    allocation_per_trade_inr: float = 10_000.0
     dynamic_allocation_enabled: bool = True
     min_allocation_pct_per_trade: float = 10.0
     max_allocation_pct_per_trade: float = 50.0
@@ -78,7 +77,7 @@ class DecisionConfig:
             self.max_allocation_pct_per_trade - self.min_allocation_pct_per_trade
         )
         allocated = available_capital_inr * (alloc_pct / 100.0)
-        return round(min(allocated, hard_cap, self.allocation_per_trade_inr), 2)
+        return round(min(allocated, hard_cap), 2)
 
 
 @dataclass
