@@ -39,8 +39,16 @@ def rsi(closes: Sequence[float], period: int = 14) -> list[float]:
         gains.append(max(diff, 0.0))
         losses.append(max(-diff, 0.0))
 
-    avg_gain = sum(gains[1 : period + 1]) / period if len(gains) > period else sum(gains[1:]) / max(1, len(gains) - 1)
-    avg_loss = sum(losses[1 : period + 1]) / period if len(losses) > period else sum(losses[1:]) / max(1, len(losses) - 1)
+    avg_gain = (
+        sum(gains[1 : period + 1]) / period
+        if len(gains) > period
+        else sum(gains[1:]) / max(1, len(gains) - 1)
+    )
+    avg_loss = (
+        sum(losses[1 : period + 1]) / period
+        if len(losses) > period
+        else sum(losses[1:]) / max(1, len(losses) - 1)
+    )
 
     out = [50.0] * len(closes)
     for i in range(period, len(closes)):
