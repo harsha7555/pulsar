@@ -208,6 +208,17 @@ jobs:
                   except Exception as exc:
                       print(f"[TELEGRAM] ERROR -> {exc}")
 
+          def log_diag(tag: str = "AUTO-DIAG") -> None:
+              exec_bot = getattr(orch, "exec_bot", None)
+              print(
+                  f"[{tag}]",
+                  "mode=", getattr(getattr(cfg, "pulsar", None), "mode", None),
+                  "quotes=", len(getattr(orch, "latest_quotes", {})),
+                  "candle_ts=", getattr(orch, "last_candle_ts", {}),
+                  "trades=", getattr(exec_bot, "trades_taken", None),
+                  "positions=", list(getattr(exec_bot, "positions", {}).keys()),
+              )
+
           def run_cycle() -> bool:
               for attr in ("candles", "latest_candles", "_candles"):
                   if hasattr(orch, attr):
@@ -224,12 +235,14 @@ jobs:
 
           if mode != "loop" or loop_minutes == 0:
               run_cycle()
+              log_diag()
           else:
               session_id = getattr(orch, "session_id", "pulsar-session")
               deadline = time.monotonic() + (loop_minutes * 60)
               ping(f"Pulsar AUTO loop started ({loop_minutes}m) — Session {session_id}")
               while time.monotonic() < deadline and not getattr(orch, "stop_requested", False):
                   has_step = run_cycle()
+                  log_diag("AUTO-LOOP-DIAG")
                   if not has_step:
                       break
                   rem = deadline - time.monotonic()
