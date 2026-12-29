@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Sequence
 
@@ -88,3 +89,30 @@ def vwap(candles: Sequence[Candle]) -> list[float]:
         cum_v += vol
         out.append(cum_pv / cum_v if cum_v > 0 else float(c.close))
     return out
+
+
+def bollinger_bands(
+    values: Sequence[float],
+    period: int = 20,
+    num_std: float = 2.0,
+) -> tuple[list[float], list[float], list[float]]:
+    """Return (upper, middle, lower) Bollinger Bands for a sequence of prices."""
+    n = len(values)
+    if n == 0 or period <= 0:
+        return [], [], []
+
+    upper: list[float] = []
+    middle: list[float] = []
+    lower: list[float] = []
+
+    for i in range(n):
+        start = max(0, i - period + 1)
+        window = [float(v) for v in values[start : i + 1]]
+        mid = sum(window) / len(window)
+        variance = sum((x - mid) ** 2 for x in window) / len(window)
+        std = math.sqrt(variance)
+        middle.append(mid)
+        upper.append(mid + num_std * std)
+        lower.append(mid - num_std * std)
+
+    return upper, middle, lower
