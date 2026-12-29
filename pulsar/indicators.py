@@ -91,6 +91,11 @@ def vwap(candles: Sequence[Candle]) -> list[float]:
     return out
 
 
+def session_vwap(candles: Sequence[Candle]) -> list[float]:
+    """Compute session VWAP series over the provided candles."""
+    return vwap(candles)
+
+
 def bollinger_bands(
     values: Sequence[float],
     period: int = 20,
