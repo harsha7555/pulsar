@@ -213,7 +213,7 @@ class PulsarOrchestrator:
                 report=report,
                 votes=votes,
                 usd_inr_rate=self.usd_inr_rate,
-                trades_taken=self.daily_trades_taken,
+                trades_taken=self.exec_bot.trades_taken,
                 open_coins=set(self.exec_bot.positions.keys()),
             )
             if decision.action == "REJECT" or not decision.contract:
@@ -244,7 +244,7 @@ class PulsarOrchestrator:
                     confidence=getattr(decision, "avg_confidence", None),
                     consensus_votes=len(votes),
                 )
-                self.daily_trades_taken += 1
+                self.daily_trades_taken = self.exec_bot.trades_taken
                 self.trades_today.append(
                     {
                         "coin": decision.coin,
@@ -272,7 +272,7 @@ class PulsarOrchestrator:
         )
 
         allocation = max(min_alloc, min(max_alloc, remaining))
-        if remaining - allocation < min_alloc and self.daily_trades_taken < self.cfg.pulsar.max_trades_per_session:
+        if remaining - allocation < min_alloc and self.exec_bot.trades_taken < self.cfg.pulsar.max_trades_per_session:
             allocation = remaining - min_alloc + min_alloc
 
         return round(max(0.0, min(allocation, max_alloc)), 0)
@@ -360,7 +360,7 @@ class PulsarOrchestrator:
                 confidence=getattr(item.decision, "avg_confidence", None),
                 consensus_votes=len(getattr(item.decision, "votes", ())) or self.cfg.pulsar.min_consensus_votes,
             )
-            self.daily_trades_taken += 1
+            self.daily_trades_taken = self.exec_bot.trades_taken
             self.trades_today.append(
                 {
                     "coin": item.decision.coin,
@@ -372,23 +372,81 @@ class PulsarOrchestrator:
             )
         except ValueError as exc:
             print(f"[Pending take skipped] {exc}")
+            if "Max trade allocation" in str(exc):
+                self.notifier.send_text(
+                    f"Max trade allocation {self.exec_bot.trades_taken}/{self.cfg.pulsar.max_trades_per_session} reached."
+                )
 
-    def _exit_positions(self, coin: str | None = None, reason: str = "Manual exit") -> None:
+    def _manual_buy(self, coin: str, option_type: str, custom_premium_inr: float | None = None) -> None:
+        coin_u = coin.upper()
+        opt_u = option_type.upper()
+        q = self.latest_quotes.get(coin_u)
+        spot_usd = q.ltp if q else 90000.0
+        candles = self.latest_candles.get(coin_u, [])
+        atr_pct = 1.2
+        if len(candles) >= 15 and spot_usd > 0:
+            highs = [c.high for c in candles[-14:]]
+            lows = [c.low for c in candles[-14:]]
+            atr_pct = max(0.2, ((max(highs) - min(lows)) / spot_usd) * 100.0)
+
+        contract = self.chain.select_contract(
+            coin=coin_u,
+            option_type=opt_u,
+            spot_usd=spot_usd,
+            atr_pct=atr_pct,
+            usd_inr_rate=self.usd_inr_rate,
+        )
+        try:
+            pos = self.exec_bot.open_position(
+                contract,
+                spot_usd,
+                f"Manual /buy {coin_u} {opt_u}",
+                candles,
+                custom_premium_inr=custom_premium_inr,
+                confidence=float(self.cfg.pulsar.min_confidence),
+                consensus_votes=self.cfg.pulsar.min_consensus_votes,
+            )
+            self.daily_trades_taken = self.exec_bot.trades_taken
+            self.trades_today.append(
+                {
+                    "coin": coin_u,
+                    "action": f"BUY_{opt_u}",
+                    "allocation": pos.entry_cost_inr,
+                    "premium": pos.entry_premium_inr,
+                    "timestamp": fmt_ist(),
+                }
+            )
+        except ValueError as exc:
+            print(f"[Manual /buy skipped] {exc}")
+            if "Max trade allocation" in str(exc):
+                self.notifier.send_text(
+                    f"Max trade allocation {self.exec_bot.trades_taken}/{self.cfg.pulsar.max_trades_per_session} reached."
+                )
+
+    def _exit_positions(
+        self,
+        coin: str | None = None,
+        reason: str = "Manual exit",
+        custom_exit_inr: float | None = None,
+    ) -> None:
         targets = [coin.upper()] if coin else list(self.exec_bot.positions.keys())
         for c in targets:
             pos = self.exec_bot.positions.get(c)
             if not pos:
                 continue
-            q = self.latest_quotes.get(c)
-            mark = (
-                self.exec_bot.current_premium_inr(pos, q.ltp, self.usd_inr_rate)
-                if q
-                else pos.entry_premium_inr
-            )
+            if custom_exit_inr is not None and custom_exit_inr > 0:
+                mark = custom_exit_inr
+            else:
+                q = self.latest_quotes.get(c)
+                mark = (
+                    self.exec_bot.current_premium_inr(pos, q.ltp, self.usd_inr_rate)
+                    if q
+                    else pos.entry_premium_inr
+                )
             self.exec_bot.close_position(c, mark, reason, self.latest_candles.get(c, ()))
 
     def handle_action(self, act: object) -> None:
-        """Handle Telegram actions, confirmations, and exit/close commands."""
+        """Handle Telegram actions, confirmations, and /take, /buy, /sell, /exit commands."""
         kind = getattr(act, "kind", "")
         payload = str(getattr(act, "payload", "") or "").strip()
         callback_id = str(getattr(act, "callback_id", "") or "")
@@ -421,9 +479,15 @@ class PulsarOrchestrator:
                 self._take_pending(parts[1], custom_premium_inr=custom_px)
             elif cmd == "/skip" and len(parts) >= 2:
                 self.pending.pop(parts[1], None)
+            elif cmd == "/buy" and len(parts) >= 3:
+                coin = parts[1].upper()
+                opt_type = parts[2].upper()
+                custom_px = float(parts[3]) if len(parts) >= 4 else None
+                self._manual_buy(coin, opt_type, custom_premium_inr=custom_px)
             elif cmd in ("/exit", "/close", "/sell"):
                 coin = parts[1].upper() if len(parts) >= 2 else None
-                self._exit_positions(coin, reason=f"Manual {cmd} command")
+                custom_px = float(parts[2]) if len(parts) >= 3 else None
+                self._exit_positions(coin, reason=f"Manual {cmd} command", custom_exit_inr=custom_px)
         elif isinstance(act, TelegramAction):
             if act.kind == "confirm_yes":
                 self._take_pending(act.payload)
