@@ -130,6 +130,8 @@ class ExecReporterBot:
         reason: str,
         candles: Sequence[Candle] = (),
         custom_premium_inr: float | None = None,
+        confidence: float | None = None,
+        consensus_votes: int | None = None,
     ) -> OptionPosition:
         if self.trades_taken >= self.cfg.pulsar.max_trades_per_session:
             raise ValueError(
@@ -139,7 +141,17 @@ class ExecReporterBot:
             raise ValueError(f"Position already open for {contract.coin}")
 
         prem_inr = custom_premium_inr if (custom_premium_inr and custom_premium_inr > 0) else contract.premium_inr
-        budget = min(self.cfg.pulsar.allocation_per_trade_inr, self.cash_inr)
+        if hasattr(self.cfg.pulsar, "compute_trade_allocation") and confidence is not None:
+            votes = consensus_votes if consensus_votes is not None else self.cfg.pulsar.min_consensus_votes
+            target_budget = self.cfg.pulsar.compute_trade_allocation(
+                available_capital_inr=self.cash_inr,
+                confidence=confidence,
+                consensus_votes=votes,
+            )
+        else:
+            target_budget = min(self.cfg.pulsar.allocation_per_trade_inr, self.cash_inr * 0.5)
+        budget = min(target_budget, self.cash_inr)
+
         fee_rate = self._fee_rate()
         qty = round((budget / (1.0 + fee_rate)) / max(1.0, prem_inr), 4)
         if qty <= 0:
