@@ -137,3 +137,54 @@ def bollinger_bands(
         lower.append(mid - num_std * std)
 
     return upper, middle, lower
+
+
+def supertrend(
+    candles: Sequence[Candle],
+    period: int = 10,
+    multiplier: float = 3.0,
+) -> tuple[list[float], list[int]]:
+    """Return (supertrend_line, direction) where direction is 1 (bullish) or -1 (bearish)."""
+    n = len(candles)
+    if n == 0:
+        return [], []
+
+    atr_vals = atr(candles, period=period)
+    line: list[float] = []
+    direction: list[int] = []
+    final_upper = 0.0
+    final_lower = 0.0
+    prev_dir = 1
+
+    for i, c in enumerate(candles):
+        hl2 = (float(c.high) + float(c.low)) / 2.0
+        a = atr_vals[i] if i < len(atr_vals) else 0.0
+        basic_upper = hl2 + multiplier * a
+        basic_lower = hl2 - multiplier * a
+
+        if i == 0:
+            final_upper = basic_upper
+            final_lower = basic_lower
+            curr_dir = 1 if float(c.close) >= hl2 else -1
+        else:
+            prev_close = float(candles[i - 1].close)
+            final_upper = (
+                basic_upper
+                if (basic_upper < final_upper or prev_close > final_upper)
+                else final_upper
+            )
+            final_lower = (
+                basic_lower
+                if (basic_lower > final_lower or prev_close < final_lower)
+                else final_lower
+            )
+            if prev_dir == 1:
+                curr_dir = -1 if float(c.close) < final_lower else 1
+            else:
+                curr_dir = 1 if float(c.close) > final_upper else -1
+
+        line.append(final_lower if curr_dir == 1 else final_upper)
+        direction.append(curr_dir)
+        prev_dir = curr_dir
+
+    return line, direction
