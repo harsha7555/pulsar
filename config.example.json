@@ -23,7 +23,10 @@
     "max_trades_per_session": 10,
     "max_open_positions": 3,
     "initial_capital_inr": 100000.0,
-    "allocation_per_trade_inr": 10000.0,
+    "allocation_per_trade_inr": 50000.0,
+    "dynamic_allocation_enabled": true,
+    "min_allocation_pct_per_trade": 10.0,
+    "max_allocation_pct_per_trade": 50.0,
     "strike_mode": "ATM",
     "sl_pct": 25.0,
     "tp_pct": 50.0,
@@ -44,6 +47,8 @@
   "telegram": {
     "enabled": true,
     "bot_token": "",
+    "chat_id": "",
+    "group_id": "",
     "channel_id": "",
     "admin_user_id": ""
   },
