@@ -5,7 +5,7 @@ from __future__ import annotations
 import time
 import uuid
 from dataclasses import dataclass
-from typing import Callable
+from typing import Any, Callable
 
 from .bots.alpha_bots import AlphaBotSuite
 from .bots.chain_bot import ChainBot
@@ -18,6 +18,60 @@ from .config import PulsarConfig
 from .indicators import Candle
 from .storage import PulsarStorage
 from .telegram_notifier import TelegramAction, TelegramNotifier
+
+
+class _CandleRecord(dict):
+    """Dict candle that also supports attribute reads like ``candle.timestamp_ms``."""
+
+    _TS_KEYS = ("timestamp_ms", "ts_ms", "time", "t", "timestamp")
+
+    def __getattr__(self, name: str) -> Any:
+        if name in self:
+            return self[name]
+        if name == "timestamp_ms":
+            for key in self._TS_KEYS:
+                if key in self and self[key] is not None:
+                    return self[key]
+            return 0
+        raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
+
+
+def _candle_timestamp_ms(candle: Any, default: int = 0) -> int:
+    """Return timestamp_ms from either a Candle object or a dict record."""
+    if candle is None:
+        return default
+    if isinstance(candle, dict):
+        for key in _CandleRecord._TS_KEYS:
+            if key in candle and candle[key] is not None:
+                return int(candle[key])
+        return default
+    val = getattr(candle, "timestamp_ms", None)
+    return default if val is None else int(val)
+
+
+def _candle_float(candle: Any, attr: str, default: float = 0.0) -> float:
+    """Return a float OHLC field from either a Candle object or a dict record."""
+    if isinstance(candle, dict):
+        val = candle.get(attr, default)
+    else:
+        val = getattr(candle, attr, default)
+    return default if val is None else float(val)
+
+
+def _normalize_candles(candles: list[Any] | None) -> list[Any]:
+    """Wrap dict candles in _CandleRecord while leaving Candle objects untouched."""
+    if not isinstance(candles, list):
+        return [] if candles is None else candles
+    out: list[Any] = []
+    for item in candles:
+        if isinstance(item, dict) and not isinstance(item, _CandleRecord):
+            rec = _CandleRecord(item)
+            if "timestamp_ms" not in rec:
+                rec["timestamp_ms"] = _candle_timestamp_ms(item, default=0)
+            out.append(rec)
+        else:
+            out.append(item)
+    return out
 
 
 @dataclass
@@ -197,10 +251,11 @@ class PulsarOrchestrator:
             except Exception as exc:
                 print(f"[Candle error {coin}] {exc}")
                 continue
+            candles = _normalize_candles(candles)
             if len(candles) < 36:
                 continue
             self.latest_candles[coin] = candles
-            closed_ts = candles[-2].timestamp_ms
+            closed_ts = _candle_timestamp_ms(candles[-2])
             if self.last_candle_ts.get(coin) == closed_ts:
                 continue
             self.last_candle_ts[coin] = closed_ts
@@ -385,8 +440,8 @@ class PulsarOrchestrator:
         candles = self.latest_candles.get(coin_u, [])
         atr_pct = 1.2
         if len(candles) >= 15 and spot_usd > 0:
-            highs = [c.high for c in candles[-14:]]
-            lows = [c.low for c in candles[-14:]]
+            highs = [_candle_float(c, "high") for c in candles[-14:]]
+            lows = [_candle_float(c, "low") for c in candles[-14:]]
             atr_pct = max(0.2, ((max(highs) - min(lows)) / spot_usd) * 100.0)
 
         contract = self.chain.select_contract(
