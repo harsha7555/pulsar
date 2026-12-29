@@ -373,8 +373,22 @@ class PulsarOrchestrator:
         except ValueError as exc:
             print(f"[Pending take skipped] {exc}")
 
+    def _exit_positions(self, coin: str | None = None, reason: str = "Manual exit") -> None:
+        targets = [coin.upper()] if coin else list(self.exec_bot.positions.keys())
+        for c in targets:
+            pos = self.exec_bot.positions.get(c)
+            if not pos:
+                continue
+            q = self.latest_quotes.get(c)
+            mark = (
+                self.exec_bot.current_premium_inr(pos, q.ltp, self.usd_inr_rate)
+                if q
+                else pos.entry_premium_inr
+            )
+            self.exec_bot.close_position(c, mark, reason, self.latest_candles.get(c, ()))
+
     def handle_action(self, act: object) -> None:
-        """Handle Telegram actions, confirmations, and /take or /skip commands."""
+        """Handle Telegram actions, confirmations, and exit/close commands."""
         kind = getattr(act, "kind", "")
         payload = str(getattr(act, "payload", "") or "").strip()
         callback_id = str(getattr(act, "callback_id", "") or "")
@@ -391,6 +405,10 @@ class PulsarOrchestrator:
             self.pending.pop(payload, None)
             if callback_id:
                 self.notifier.answer_callback(callback_id, "Skipped")
+        elif kind in ("exit", "close", "square_off"):
+            self._exit_positions(payload or None, reason=f"Manual {kind}")
+            if callback_id:
+                self.notifier.answer_callback(callback_id, "Position closed")
         elif kind == "command":
             parts = payload.split()
             cmd = parts[0].lower() if parts else ""
@@ -403,17 +421,9 @@ class PulsarOrchestrator:
                 self._take_pending(parts[1], custom_premium_inr=custom_px)
             elif cmd == "/skip" and len(parts) >= 2:
                 self.pending.pop(parts[1], None)
-            elif cmd == "/exit" and len(parts) >= 2:
-                coin = parts[1].upper()
-                pos = self.exec_bot.positions.get(coin)
-                if pos:
-                    q = self.latest_quotes.get(coin)
-                    mark = (
-                        self.exec_bot.current_premium_inr(pos, q.ltp, self.usd_inr_rate)
-                        if q
-                        else pos.entry_premium_inr
-                    )
-                    self.exec_bot.close_position(coin, mark, "Manual /exit command", self.latest_candles.get(coin, ()))
+            elif cmd in ("/exit", "/close", "/sell"):
+                coin = parts[1].upper() if len(parts) >= 2 else None
+                self._exit_positions(coin, reason=f"Manual {cmd} command")
         elif isinstance(act, TelegramAction):
             if act.kind == "confirm_yes":
                 self._take_pending(act.payload)
