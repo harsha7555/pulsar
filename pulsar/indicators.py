@@ -17,6 +17,22 @@ class Candle:
     volume: float = 0.0
 
 
+def sma(values: Sequence[float], period: int) -> list[float]:
+    if not values or period <= 0:
+        return []
+    out: list[float] = []
+    running = 0.0
+    for i, raw in enumerate(values):
+        val = float(raw)
+        running += val
+        if i >= period:
+            running -= float(values[i - period])
+            out.append(running / period)
+        else:
+            out.append(running / (i + 1))
+    return out
+
+
 def ema(values: Sequence[float], period: int) -> list[float]:
     if not values or period <= 0:
         return []
