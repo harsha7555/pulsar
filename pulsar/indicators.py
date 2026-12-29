@@ -94,6 +94,59 @@ def atr(candles: Sequence[Candle], period: int = 14) -> list[float]:
     return ema(trs, period)
 
 
+def adx(candles: Sequence[Candle], period: int = 14) -> list[float]:
+    """Return Average Directional Index (ADX) series matching len(candles)."""
+    n = len(candles)
+    if n == 0 or period <= 0:
+        return []
+    if n == 1:
+        return [0.0]
+
+    plus_dm: list[float] = [0.0]
+    minus_dm: list[float] = [0.0]
+    tr_list: list[float] = [float(candles[0].high) - float(candles[0].low)]
+
+    for i in range(1, n):
+        curr = candles[i]
+        prev = candles[i - 1]
+        up_move = float(curr.high) - float(prev.high)
+        down_move = float(prev.low) - float(curr.low)
+
+        pdm = up_move if (up_move > down_move and up_move > 0.0) else 0.0
+        mdm = down_move if (down_move > up_move and down_move > 0.0) else 0.0
+        tr = max(
+            float(curr.high) - float(curr.low),
+            abs(float(curr.high) - float(prev.close)),
+            abs(float(curr.low) - float(prev.close)),
+        )
+        plus_dm.append(pdm)
+        minus_dm.append(mdm)
+        tr_list.append(tr)
+
+    atr_vals = ema(tr_list, period)
+    plus_di: list[float] = []
+    minus_di: list[float] = []
+    dx: list[float] = []
+
+    smooth_pdm = ema(plus_dm, period)
+    smooth_mdm = ema(minus_dm, period)
+
+    for i in range(n):
+        denom = atr_vals[i] if i < len(atr_vals) else 0.0
+        if denom <= 0.0:
+            pdi = 0.0
+            mdi = 0.0
+        else:
+            pdi = 100.0 * (smooth_pdm[i] / denom)
+            mdi = 100.0 * (smooth_mdm[i] / denom)
+        plus_di.append(pdi)
+        minus_di.append(mdi)
+        di_sum = pdi + mdi
+        dx.append(100.0 * abs(pdi - mdi) / di_sum if di_sum > 0.0 else 0.0)
+
+    return ema(dx, period)
+
+
 def vwap(candles: Sequence[Candle]) -> list[float]:
     out: list[float] = []
     cum_pv = 0.0
