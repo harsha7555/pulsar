@@ -1,4 +1,4 @@
-name: CI
+name: Pulsar CI & Trade
 
 on:
   push:
@@ -9,23 +9,26 @@ on:
     - cron: "*/15 * * * *"
   workflow_dispatch:
     inputs:
-      continuous_minutes:
-        description: "Continuous loop duration in minutes (0 = single check)"
+      mode:
+        description: "Run mode: once or loop"
         required: false
-        default: "15"
+        default: "once"
+      loop_minutes:
+        description: "Loop duration in minutes when mode=loop"
+        required: false
+        default: "12"
       poll_seconds:
-        description: "Seconds between loop iterations"
+        description: "Seconds between loop cycles"
         required: false
         default: "60"
 
 concurrency:
-  group: pulsar-ci-continuous
-  cancel-in-progress: false
+  group: pulsar-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   test:
     runs-on: ubuntu-latest
-    timeout-minutes: 360
     strategy:
       fail-fast: true
       matrix:
@@ -40,7 +43,7 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
-      - name: Install optional dependencies
+      - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
@@ -48,68 +51,39 @@ jobs:
       - name: Run Pulsar Bot unit tests
         run: python -m unittest discover -s tests -v
 
-      - name: Continuous Telegram notification loop (DM + Group)
-        if: github.event_name != 'pull_request' && matrix.python-version == '3.12'
+  pulsar-trade:
+    needs: test
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run Pulsar paper trading bot
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           TELEGRAM_GROUP_ID: ${{ secrets.TELEGRAM_GROUP_ID }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           COINDCX_API_KEY: ${{ secrets.COINDCX_API_KEY }}
           COINDCX_API_SECRET: ${{ secrets.COINDCX_API_SECRET }}
-          CONTINUOUS_MINUTES: ${{ github.event.inputs.continuous_minutes || '15' }}
+          RUN_MODE: ${{ github.event.inputs.mode || 'once' }}
+          LOOP_MINUTES: ${{ github.event.inputs.loop_minutes || '12' }}
           POLL_SECONDS: ${{ github.event.inputs.poll_seconds || '60' }}
-          GITHUB_EVENT_NAME: ${{ github.event_name }}
         run: |
-          python - <<'EOF'
-          import os
-          import time
-          import requests
-
-          tok = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
-          if not tok:
-              print("TELEGRAM_BOT_TOKEN is empty; skipping live Telegram loop.")
-              raise SystemExit(0)
-
-          targets = []
-          for label, env_key in (("DM", "TELEGRAM_CHAT_ID"), ("GROUP", "TELEGRAM_GROUP_ID")):
-              val = os.environ.get(env_key, "").strip()
-              if val:
-                  targets.append((label, val))
-
-          if not targets:
-              print("No TELEGRAM_CHAT_ID or TELEGRAM_GROUP_ID set; skipping.")
-              raise SystemExit(0)
-
-          event_name = os.environ.get("GITHUB_EVENT_NAME", "")
-          if event_name == "push":
-              duration_sec = 0
-          else:
-              mins = max(0, int(os.environ.get("CONTINUOUS_MINUTES", "15") or "15"))
-              duration_sec = mins * 60
-
-          poll_sec = max(10, int(os.environ.get("POLL_SECONDS", "60") or "60"))
-          deadline = time.monotonic() + duration_sec
-          cycle = 0
-
-          def send_combined(text: str) -> None:
-              for label, chat_id in targets:
-                  try:
-                      r = requests.post(
-                          f"https://api.telegram.org/bot{tok}/sendMessage",
-                          json={"chat_id": chat_id, "text": text},
-                          timeout=15,
-                      )
-                      print(f"[{label}] HTTP {r.status_code} -> {r.text[:180]}")
-                  except Exception as exc:
-                      print(f"[{label}] ERROR -> {exc}")
-
-          send_combined(f"Pulsar Bot active ({event_name}) — combined DM & Group feed started.")
-
-          while True:
-              cycle += 1
-              if duration_sec == 0 or time.monotonic() >= deadline:
-                  break
-              time.sleep(poll_sec)
-              remaining = max(0, int(deadline - time.monotonic()))
-              send_combined(f"Pulsar heartbeat #{cycle} — remaining window: {remaining}s")
-          EOF
+          if [ "$RUN_MODE" = "loop" ]; then
+            python -m pulsar.run_bot --loop-minutes "$LOOP_MINUTES" --poll-seconds "$POLL_SECONDS"
+          else
+            python -m pulsar.run_bot --once
+          fi
