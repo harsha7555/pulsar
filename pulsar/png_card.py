@@ -6,7 +6,7 @@ import struct
 import zlib
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Sequence
+from typing import Any, Sequence
 
 from .clock import ms_to_ist
 from .indicators import Candle
@@ -72,8 +72,31 @@ class CardData:
     hero_sub: str = ""
     footer: str = "Pulsar Multi-Bot Options Terminal  |  CoinDCX CE/PE  |  IST (UTC+05:30)"
     series: Sequence[float] = ()
-    candles: Sequence[Candle] = ()
+    candles: Sequence[Any] = ()
     overlay: TradeChartOverlay | None = None
+
+
+def _candle_field(candle: Any, name: str, default: float = 0.0) -> float:
+    if isinstance(candle, dict):
+        val = candle.get(name, default)
+    else:
+        val = getattr(candle, name, default)
+    if val is None:
+        return default
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def _candle_ts_ms(candle: Any) -> int:
+    if isinstance(candle, dict):
+        for key in ("timestamp_ms", "ts_ms", "time", "t", "timestamp"):
+            if key in candle and candle[key] is not None:
+                return int(candle[key])
+        return 0
+    val = getattr(candle, "timestamp_ms", None)
+    return 0 if val is None else int(val)
 
 
 def render_card_png(card: CardData, out_path: str | Path) -> Path:
@@ -127,7 +150,13 @@ def _draw_dashed_hline(draw, x0: int, x1: int, y: int, color: tuple[int, int, in
         x += 15
 
 
-def _draw_candlestick_chart(draw, box: tuple[int, int, int, int], candles: Sequence[Candle], overlay: TradeChartOverlay | None, fonts: dict) -> None:
+def _draw_candlestick_chart(
+    draw,
+    box: tuple[int, int, int, int],
+    candles: Sequence[Any],
+    overlay: TradeChartOverlay | None,
+    fonts: dict,
+) -> None:
     x0, y0, x1, y1 = box
     draw.rounded_rectangle(box, radius=12, fill=CARD_INNER, outline=BORDER, width=1)
     chart_candles = list(candles[-48:])
@@ -139,11 +168,13 @@ def _draw_candlestick_chart(draw, box: tuple[int, int, int, int], candles: Seque
     vol_h = int((cy1 - cy0) * 0.18)
     price_y1 = cy1 - vol_h - 10
 
-    prices = [c.high for c in chart_candles] + [c.low for c in chart_candles]
+    highs = [_candle_field(c, "high") for c in chart_candles]
+    lows = [_candle_field(c, "low") for c in chart_candles]
+    prices = highs + lows
     if overlay:
         for lv in (overlay.entry_price, overlay.exit_price, overlay.sl_price, overlay.tp_price):
             if lv is not None and lv > 0:
-                prices.append(lv)
+                prices.append(float(lv))
     p_min, p_max = min(prices), max(prices)
     pad_p = (p_max - p_min) * 0.08 or (p_max * 0.005) or 1.0
     p_min -= pad_p
@@ -165,23 +196,34 @@ def _draw_candlestick_chart(draw, box: tuple[int, int, int, int], candles: Seque
     for idx in range(0, n, max(1, n // 5)):
         vx = int(cx0 + (idx + 0.5) * step_w)
         draw.line([(vx, cy0), (vx, cy1)], fill=GRID_LINE, width=1)
-        draw.text((vx - 18, cy1 + 8), ms_to_ist(chart_candles[idx].timestamp_ms).strftime("%H:%M"), fill=TEXT_DIM, font=fonts["axis"])
+        ts_ms = _candle_ts_ms(chart_candles[idx])
+        if ts_ms > 0:
+            draw.text((vx - 18, cy1 + 8), ms_to_ist(ts_ms).strftime("%H:%M"), fill=TEXT_DIM, font=fonts["axis"])
 
     if overlay and overlay.entry_price and overlay.exit_price:
-        ey, xy = py(overlay.entry_price), py(overlay.exit_price)
-        draw.rectangle([cx0, min(ey, xy), cx1, max(ey, xy)], fill=GREEN_SOFT if overlay.exit_price >= overlay.entry_price else RED_SOFT)
+        ey, xy = py(float(overlay.entry_price)), py(float(overlay.exit_price))
+        draw.rectangle(
+            [cx0, min(ey, xy), cx1, max(ey, xy)],
+            fill=GREEN_SOFT if overlay.exit_price >= overlay.entry_price else RED_SOFT,
+        )
 
-    max_vol = max((c.volume for c in chart_candles), default=1.0) or 1.0
+    vols = [_candle_field(c, "volume") for c in chart_candles]
+    max_vol = max(vols, default=1.0) or 1.0
     bw = max(4, int(step_w * 0.62))
     for i, c in enumerate(chart_candles):
         mx = int(cx0 + (i + 0.5) * step_w)
-        bull = c.close >= c.open
+        c_open = _candle_field(c, "open")
+        c_high = _candle_field(c, "high")
+        c_low = _candle_field(c, "low")
+        c_close = _candle_field(c, "close")
+        c_vol = vols[i]
+        bull = c_close >= c_open
         col = GREEN if bull else RED
-        vh = int((c.volume / max_vol) * vol_h)
+        vh = int((c_vol / max_vol) * vol_h)
         if vh > 0:
             draw.rectangle([mx - bw // 2, cy1 - vh, mx + bw // 2, cy1], fill=(20, 92, 68) if bull else (105, 34, 42))
-        draw.line([(mx, py(c.high)), (mx, py(c.low))], fill=col, width=2)
-        oy, cy_p = py(c.open), py(c.close)
+        draw.line([(mx, py(c_high)), (mx, py(c_low))], fill=col, width=2)
+        oy, cy_p = py(c_open), py(c_close)
         tb, bb = min(oy, cy_p), max(oy, cy_p)
         if bb - tb < 2:
             bb = tb + 2
@@ -196,7 +238,7 @@ def _draw_candlestick_chart(draw, box: tuple[int, int, int, int], candles: Seque
         ):
             if pval is None or pval <= 0:
                 continue
-            ly = py(pval)
+            ly = py(float(pval))
             _draw_dashed_hline(draw, cx0, cx1, ly, lcol)
             txt = f"{tag} {pval:,.0f}" if pval >= 100 else f"{tag} {pval:,.2f}"
             draw.rounded_rectangle([cx1 + 4, ly - 11, x1 - 6, ly + 11], radius=4, fill=lcol)
@@ -219,7 +261,10 @@ def _draw_equity_chart(draw, box: tuple[int, int, int, int], series: Sequence[fl
         gy = cy0 + int(frac * (cy1 - cy0))
         draw.line([(cx0, gy), (cx1, gy)], fill=GRID_LINE, width=1)
         draw.text((cx1 + 10, gy - 7), f"INR {hi - frac * span:,.0f}", fill=TEXT_DIM, font=fonts["axis"])
-    pts = [(cx0 + int((i / max(1, len(series) - 1)) * (cx1 - cx0)), cy1 - int(((v - lo) / span) * (cy1 - cy0))) for i, v in enumerate(series)]
+    pts = [
+        (cx0 + int((i / max(1, len(series) - 1)) * (cx1 - cx0)), cy1 - int(((v - lo) / span) * (cy1 - cy0)))
+        for i, v in enumerate(series)
+    ]
     up = series[-1] >= series[0]
     lc = GREEN if up else RED
     draw.polygon(pts + [(pts[-1][0], cy1), (pts[0][0], cy1)], fill=GREEN_SOFT if up else RED_SOFT)
@@ -236,15 +281,19 @@ def _render_pillow(card: CardData, path: Path) -> Path:
     img = Image.new("RGB", (width, height), BG_TOP)
     draw = ImageDraw.Draw(img)
     fonts = _find_fonts(ImageFont)
-    accent = ACCENTS.get(card.accent, BLUE)
+    accent_key = str(card.accent or "INFO").upper()
+    accent = ACCENTS.get(accent_key, BLUE)
 
     for y in range(height):
         t = y / max(1, height - 1)
-        draw.line([(0, y), (width, y)], fill=(
-            int(BG_TOP[0] * (1 - t) + BG_BOTTOM[0] * t),
-            int(BG_TOP[1] * (1 - t) + BG_BOTTOM[1] * t),
-            int(BG_TOP[2] * (1 - t) + BG_BOTTOM[2] * t),
-        ))
+        draw.line(
+            [(0, y), (width, y)],
+            fill=(
+                int(BG_TOP[0] * (1 - t) + BG_BOTTOM[0] * t),
+                int(BG_TOP[1] * (1 - t) + BG_BOTTOM[1] * t),
+                int(BG_TOP[2] * (1 - t) + BG_BOTTOM[2] * t),
+            ),
+        )
 
     draw.rounded_rectangle([24, 24, width - 24, height - 24], radius=18, fill=CARD_BG, outline=BORDER, width=2)
     draw.rounded_rectangle([24, 24, width - 24, 34], radius=6, fill=accent)
@@ -263,7 +312,7 @@ def _render_pillow(card: CardData, path: Path) -> Path:
     draw.text((48, 150), card.subtitle[:76], fill=TEXT_MUTED, font=fonts["sub"])
 
     if card.hero_value:
-        hero_col = GREEN if card.accent in ("BUY", "PROFIT") else (RED if card.accent in ("LOSS", "LIMIT") else TEXT_MAIN)
+        hero_col = GREEN if accent_key in ("BUY", "PROFIT") else (RED if accent_key in ("LOSS", "LIMIT") else TEXT_MAIN)
         draw.text((width - 420, 106), card.hero_value[:22], fill=hero_col, font=fonts["hero"])
         if card.hero_sub:
             draw.text((width - 420, 150), card.hero_sub[:34], fill=TEXT_MUTED, font=fonts["sub"])
