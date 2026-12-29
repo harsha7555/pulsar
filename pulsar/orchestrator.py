@@ -166,7 +166,6 @@ class PulsarOrchestrator:
         return pos
 
     def start(self) -> None:
-        """Start autonomous session state."""
         self.daily_trades_taken = 0
         self.daily_loss_track = 0.0
         self.daily_profit_track = 0.0
@@ -178,12 +177,10 @@ class PulsarOrchestrator:
         )
 
     def stop(self) -> None:
-        """Stop autonomous session."""
         self.stop_requested = True
         self.notifier.send_text("Pulsar Bot Stopped")
 
     def run(self) -> None:
-        """Main autonomous trading loop - runs within IST session window."""
         start_lbl = fmt_ist(self.window.start_dt, "%H:%M:%S IST")
         end_lbl = fmt_ist(self.window.end_dt, "%H:%M:%S IST")
 
@@ -510,19 +507,24 @@ class PulsarOrchestrator:
     def handle_action(self, act: object) -> None:
         if act is None:
             return
-        kind = str(
-            getattr(act, "kind", None)
-            or getattr(act, "action", None)
-            or getattr(act, "type", None)
-            or ""
-        ).strip().lower()
-        payload = str(
-            getattr(act, "payload", None)
-            or getattr(act, "data", None)
-            or getattr(act, "callback_data", None)
-            or ""
-        ).strip()
-        callback_id = getattr(act, "callback_id", None) or getattr(act, "callback_query_id", None)
+        if isinstance(act, dict):
+            kind = str(act.get("kind") or act.get("action") or act.get("type") or "").strip().lower()
+            payload = str(act.get("payload") or act.get("data") or act.get("callback_data") or "").strip()
+            callback_id = act.get("callback_id") or act.get("callback_query_id")
+        else:
+            kind = str(
+                getattr(act, "kind", None)
+                or getattr(act, "action", None)
+                or getattr(act, "type", None)
+                or ""
+            ).strip().lower()
+            payload = str(
+                getattr(act, "payload", None)
+                or getattr(act, "data", None)
+                or getattr(act, "callback_data", None)
+                or ""
+            ).strip()
+            callback_id = getattr(act, "callback_id", None) or getattr(act, "callback_query_id", None)
 
         if kind in ("confirm_yes", "confirm", "take", "accept", "buy_pending", "yes", "approve"):
             pending_id = self._resolve_pending_id(payload)
@@ -550,8 +552,7 @@ class PulsarOrchestrator:
             return
 
         if kind in ("command", "cmd") or payload.startswith("/"):
-            raw = payload if payload.startswith("/") else payload
-            tokens = raw.split()
+            tokens = payload.split()
             if not tokens:
                 return
             cmd = tokens[0].lower()
