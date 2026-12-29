@@ -6,17 +6,17 @@ on:
   pull_request:
     branches: [main]
   schedule:
-    - cron: "*/15 * * * *"
+    - cron: "0 */6 * * *"
   workflow_dispatch:
     inputs:
       mode:
-        description: "Run mode: once or loop"
+        description: "Run mode: loop or once"
         required: false
-        default: "once"
+        default: "loop"
       loop_minutes:
-        description: "Loop duration in minutes when mode=loop"
+        description: "Loop duration in minutes when mode=loop (max ~345)"
         required: false
-        default: "12"
+        default: "345"
       poll_seconds:
         description: "Seconds between loop cycles"
         required: false
@@ -24,7 +24,7 @@ on:
 
 concurrency:
   group: pulsar-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: false
 
 jobs:
   test:
@@ -55,7 +55,7 @@ jobs:
     needs: test
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 355
 
     steps:
       - name: Checkout repository
@@ -71,15 +71,23 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Run Pulsar paper trading bot (AUTO)
+      - name: Restore Pulsar state (latest artifact/cache)
+        uses: actions/cache/restore@v4
+        with:
+          path: data
+          key: pulsar-state-${{ github.ref_name }}-${{ github.run_id }}
+          restore-keys: |
+            pulsar-state-${{ github.ref_name }}-
+
+      - name: Run Pulsar paper trading bot (6h AUTO loop)
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_GROUP_ID: ${{ secrets.TELEGRAM_GROUP_ID }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           COINDCX_API_KEY: ${{ secrets.COINDCX_API_KEY }}
           COINDCX_API_SECRET: ${{ secrets.COINDCX_API_SECRET }}
-          RUN_MODE: ${{ github.event.inputs.mode || 'once' }}
-          LOOP_MINUTES: ${{ github.event.inputs.loop_minutes || '12' }}
+          RUN_MODE: ${{ github.event.inputs.mode || 'loop' }}
+          LOOP_MINUTES: ${{ github.event.inputs.loop_minutes || '345' }}
           POLL_SECONDS: ${{ github.event.inputs.poll_seconds || '60' }}
         run: |
           python - <<'EOF'
@@ -87,9 +95,9 @@ jobs:
           import os
           import sys
           import time
+          from datetime import datetime, timezone
           import requests
 
-          # Support both repo-root pulsar/ and nested pulsar/pulsar/ layouts
           for candidate in (".", "pulsar"):
               if os.path.isdir(os.path.join(candidate, "pulsar")) and candidate not in sys.path:
                   sys.path.insert(0, candidate)
@@ -192,8 +200,8 @@ jobs:
           for attr in ("client", "coindcx", "exchange", "market_data", "data_client", "feed"):
               _patch_client_candles(getattr(orch, attr, None))
 
-          mode = os.environ.get("RUN_MODE", "once").strip()
-          loop_minutes = max(0, int(os.environ.get("LOOP_MINUTES", "12") or "12"))
+          mode = os.environ.get("RUN_MODE", "loop").strip()
+          loop_minutes = max(0, min(345, int(os.environ.get("LOOP_MINUTES", "345") or "345")))
           poll_seconds = max(5, int(os.environ.get("POLL_SECONDS", "60") or "60"))
 
           def ping(msg: str) -> None:
@@ -210,13 +218,25 @@ jobs:
 
           def log_diag(tag: str = "AUTO-DIAG") -> None:
               exec_bot = getattr(orch, "exec_bot", None)
+              candle_ts = getattr(orch, "last_candle_ts", {}) or {}
+              now_ms = int(time.time() * 1000)
+              stale_info = {}
+              for coin, ts in candle_ts.items():
+                  try:
+                      age_min = round((now_ms - int(ts)) / 60000.0, 1)
+                      iso = datetime.fromtimestamp(int(ts) / 1000.0, tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+                      stale_info[coin] = f"{iso} ({age_min}m old)"
+                  except Exception:
+                      stale_info[coin] = str(ts)
               print(
                   f"[{tag}]",
                   "mode=", getattr(getattr(cfg, "pulsar", None), "mode", None),
                   "quotes=", len(getattr(orch, "latest_quotes", {})),
-                  "candle_ts=", getattr(orch, "last_candle_ts", {}),
+                  "candle_age=", stale_info,
                   "trades=", getattr(exec_bot, "trades_taken", None),
                   "positions=", list(getattr(exec_bot, "positions", {}).keys()),
+                  "loss=", getattr(orch, "daily_loss_track", 0.0),
+                  "profit=", getattr(orch, "daily_profit_track", 0.0),
               )
 
           def run_cycle() -> bool:
@@ -239,15 +259,39 @@ jobs:
           else:
               session_id = getattr(orch, "session_id", "pulsar-session")
               deadline = time.monotonic() + (loop_minutes * 60)
-              ping(f"Pulsar AUTO loop started ({loop_minutes}m) — Session {session_id}")
+              ping(f"Pulsar 6h AUTO loop started ({loop_minutes}m, poll {poll_seconds}s) — Session {session_id}")
+              cycle = 0
               while time.monotonic() < deadline and not getattr(orch, "stop_requested", False):
+                  cycle += 1
                   has_step = run_cycle()
-                  log_diag("AUTO-LOOP-DIAG")
+                  if cycle == 1 or cycle % 15 == 0:
+                      log_diag(f"AUTO-LOOP-{cycle}")
                   if not has_step:
                       break
                   rem = deadline - time.monotonic()
                   if rem <= 0:
                       break
                   time.sleep(min(poll_seconds, rem))
-              ping(f"Pulsar AUTO loop finished — Session {session_id}")
+              exec_bot = getattr(orch, "exec_bot", None)
+              ping(
+                  f"Pulsar 6h AUTO loop finished — Session {session_id} | "
+                  f"trades={getattr(exec_bot, 'trades_taken', None)} | "
+                  f"open={list(getattr(exec_bot, 'positions', {}).keys())}"
+              )
           EOF
+
+      - name: Save Pulsar state (cache)
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: data
+          key: pulsar-state-${{ github.ref_name }}-${{ github.run_id }}
+
+      - name: Upload Pulsar state artifact (backup)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pulsar-state-${{ github.run_id }}
+          path: data
+          if-no-files-found: ignore
+          retention-days: 7
