@@ -124,6 +124,7 @@ class TestPulsarOrchestrator(unittest.TestCase):
         decision = PulsarDecision(
             coin="BTC",
             action="BUY_CE",
+            votes=[],
             contract=contract,
             summary="Test CE signal",
             avg_confidence=0.8,
