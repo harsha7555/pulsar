@@ -7,7 +7,6 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
-from pulsar.bots.chain_bot import OptionContract
 from pulsar.bots.pulsar_core import PulsarDecision
 from pulsar.config import PulsarConfig
 from pulsar.indicators import Candle
@@ -115,12 +114,12 @@ class TestPulsarOrchestrator(unittest.TestCase):
     def test_manual_confirm_buy_exit_and_10_trade_cap(self) -> None:
         orch = self._build_orch()
         candles = _make_candles()
-        contract = OptionContract(
+        contract = orch.chain.select_contract(
             coin="BTC",
             option_type="CE",
-            strike=95000.0,
-            premium_inr=1200.0,
-            expiry_label="WEEKLY",
+            spot_usd=95000.0,
+            atr_pct=2.0,
+            usd_inr_rate=orch.usd_inr_rate,
         )
         decision = PulsarDecision(
             coin="BTC",
