@@ -16,6 +16,18 @@ DEFAULT_PAIRS = {
     "SOL": "B-SOL_USDT",
 }
 EXPIRY_RE = re.compile(r"-(\d{2}[A-Z]{3}\d{2})-")
+STALE_TS_MS = 1766788200000
+
+
+def sanitize_timestamp_ms(ts: Any, fallback_ms: int | None = None) -> int:
+    now_ms = int(fallback_ms if fallback_ms is not None else time.time() * 1000)
+    try:
+        val = int(ts)
+    except (TypeError, ValueError):
+        return now_ms
+    if val <= 0 or val == STALE_TS_MS or val == STALE_TS_MS // 1000:
+        return now_ms
+    return val * 1000 if val < 10_000_000_000 else val
 
 
 def parse_contract_expiry(contract: str, now_utc: datetime | None = None) -> dict[str, Any]:
@@ -78,7 +90,7 @@ def fetch_live_candles_with_retry(
                     continue
                 normalized.append(
                     {
-                        "timestamp_ms": int(ts),
+                        "timestamp_ms": sanitize_timestamp_ms(ts),
                         "open": float(row.get("open", 0.0)),
                         "high": float(row.get("high", 0.0)),
                         "low": float(row.get("low", 0.0)),
@@ -154,7 +166,6 @@ def auto_close_open_positions(
     latest_quotes: dict[str, Any],
     reason: str = "SESSION_CUTOFF",
 ) -> list[dict[str, Any]]:
-    """Square off open paper positions using ExecReporterBot.current_premium_inr() when available."""
     exec_bot = getattr(orch, "exec_bot", None)
     if exec_bot is None:
         return []
@@ -197,7 +208,6 @@ def auto_close_open_positions(
             else (getattr(pos, "quantity", 1.0) or getattr(pos, "lots", 1.0) or 1.0)
         )
 
-        # Prefer executor's own option premium pricer; never multiply spot LTP * option qty.
         if has_premium_fn and spot_ltp is not None:
             try:
                 mark_prem = float(exec_bot.current_premium_inr(pos, spot_ltp, usd_inr_rate))
