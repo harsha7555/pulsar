@@ -124,6 +124,7 @@ jobs:
               "SOL": "B-SOL_USDT",
           }
           _FEED_LOGGED = set()
+          _DISCOVERY_DONE = False
 
           def _scrub_frozen_state(obj):
               if isinstance(obj, dict):
@@ -268,6 +269,90 @@ jobs:
           ]
           orch = PulsarOrchestrator() if not params else PulsarOrchestrator(cfg)
 
+          def _collect_targets(root):
+              found = []
+              seen = set()
+              queue = [root]
+              while queue:
+                  cur = queue.pop(0)
+                  if cur is None or id(cur) in seen:
+                      continue
+                  seen.add(id(cur))
+                  found.append(cur)
+                  for attr in (
+                      "exec_bot", "market_data", "data_client", "feed",
+                      "client", "coindcx", "exchange", "alpha_bots", "scout_bot", "chain_bot",
+                  ):
+                      sub = getattr(cur, attr, None)
+                      if isinstance(sub, dict):
+                          for v in sub.values():
+                              if hasattr(v, "__dict__") and id(v) not in seen:
+                                  queue.append(v)
+                      elif isinstance(sub, (list, tuple)):
+                          for v in sub:
+                              if hasattr(v, "__dict__") and id(v) not in seen:
+                                  queue.append(v)
+                      elif hasattr(sub, "__dict__") and id(sub) not in seen:
+                          queue.append(sub)
+              return found
+
+          def _find_frozen_paths(val, path="", depth=0, out=None):
+              if out is None:
+                  out = []
+              if depth > 4:
+                  return out
+              if isinstance(val, (int, float)) and int(val) == FROZEN_TS:
+                  out.append(path or "<root>")
+              elif isinstance(val, dict):
+                  for k, v in val.items():
+                      _find_frozen_paths(v, f"{path}.{k}" if path else str(k), depth + 1, out)
+              elif isinstance(val, (list, tuple)):
+                  for idx, v in enumerate(val[:25]):
+                      _find_frozen_paths(v, f"{path}[{idx}]", depth + 1, out)
+              return out
+
+          def _discover_frozen_holders(root):
+              global _DISCOVERY_DONE
+              if _DISCOVERY_DONE:
+                  return
+              _DISCOVERY_DONE = True
+              hits = []
+              for obj in _collect_targets(root):
+                  obj_name = type(obj).__name__
+                  d = getattr(obj, "__dict__", None)
+                  if not isinstance(d, dict):
+                      continue
+                  for k, v in d.items():
+                      paths = _find_frozen_paths(v, k, 0, [])
+                      if paths:
+                          hits.append(f"{obj_name}:{','.join(paths[:6])}")
+              print("[FROZEN-DISCOVERY]", hits or "none", flush=True)
+
+          def _replace_frozen_recursive(val, replacement_ts, replacement_close=None):
+              if isinstance(val, dict):
+                  changed = False
+                  for k, v in list(val.items()):
+                      if isinstance(v, (int, float)) and int(v) == FROZEN_TS:
+                          val[k] = int(replacement_ts)
+                          changed = True
+                      elif isinstance(v, (dict, list)):
+                          if _replace_frozen_recursive(v, replacement_ts, replacement_close):
+                              changed = True
+                  if changed and replacement_close is not None and "close" in val:
+                      val["close"] = float(replacement_close)
+                  return changed
+              if isinstance(val, list):
+                  changed = False
+                  for idx, v in enumerate(val):
+                      if isinstance(v, (int, float)) and int(v) == FROZEN_TS:
+                          val[idx] = int(replacement_ts)
+                          changed = True
+                      elif isinstance(v, (dict, list)):
+                          if _replace_frozen_recursive(v, replacement_ts, replacement_close):
+                              changed = True
+                  return changed
+              return False
+
           class _CandleRecord(dict):
               def __getattr__(self, name: str):
                   if name in self:
@@ -311,19 +396,23 @@ jobs:
                   m = getattr(obj, attr, None)
                   if isinstance(m, dict) and (coin in m or attr == "candles_by_symbol"):
                       m[coin] = norm_bars
+              d_obj = getattr(obj, "__dict__", None)
+              if isinstance(d_obj, dict):
+                  for k, v in list(d_obj.items()):
+                      if isinstance(v, (int, float)) and int(v) == FROZEN_TS:
+                          setattr(obj, k, int(latest_ts))
+                      elif isinstance(v, (dict, list)):
+                          _replace_frozen_recursive(v, int(latest_ts), latest_close)
 
           def _refresh_live_feed(force: bool = False) -> None:
+              _discover_frozen_holders(orch)
               ts_map = getattr(orch, "last_candle_ts", None)
               coins = list(ts_map.keys()) if isinstance(ts_map, dict) and ts_map else ["BTC", "ETH", "SOL"]
               if not isinstance(ts_map, dict):
                   ts_map = {}
                   setattr(orch, "last_candle_ts", ts_map)
 
-              targets = [orch]
-              for sub_attr in ("exec_bot", "market_data", "data_client", "feed", "client", "coindcx", "exchange"):
-                  sub = getattr(orch, sub_attr, None)
-                  if sub is not None:
-                      targets.append(sub)
+              targets = _collect_targets(orch)
 
               for coin in coins:
                   existing_ts = ts_map.get(coin)
@@ -397,7 +486,7 @@ jobs:
                   orch.run()
                   _refresh_live_feed(force=True)
                   return False
-              _refresh_live_feed(force=False)
+              _refresh_live_feed(force=True)
               return True
 
           if mode != "loop" or loop_minutes == 0:
