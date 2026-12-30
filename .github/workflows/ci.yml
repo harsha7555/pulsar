@@ -31,10 +31,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Set up Python 3.12
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: "3.12"
 
@@ -47,6 +47,7 @@ jobs:
           elif [ -f requirements.txt ]; then
             pip install --retries 2 --timeout 30 -r requirements.txt
           fi
+          python -c "import PIL" 2>/dev/null || pip install --retries 2 --timeout 30 pillow
 
       - name: Run Pulsar Bot unit tests
         env:
@@ -60,10 +61,10 @@ jobs:
     timeout-minutes: 135
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Set up Python 3.12
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: "3.12"
 
@@ -76,9 +77,10 @@ jobs:
           elif [ -f requirements.txt ]; then
             pip install --retries 2 --timeout 30 -r requirements.txt
           fi
+          python -c "import PIL" 2>/dev/null || pip install --retries 2 --timeout 30 pillow
 
-      - name: Restore Pulsar state (latest artifact/cache)
-        uses: actions/cache/restore@v4
+      - name: Restore Pulsar state (latest cache)
+        uses: actions/cache/restore@v5
         with:
           path: data
           key: pulsar-state-${{ github.ref_name }}-${{ github.run_id }}
@@ -98,14 +100,10 @@ jobs:
           POLL_SECONDS: ${{ github.event.inputs.poll_seconds || '60' }}
         run: |
           python -u - <<'EOF'
-          import glob
           import inspect
-          import json
           import os
           import sys
           import time
-          from datetime import datetime, timezone
-          import requests
 
           if hasattr(sys.stdout, "reconfigure"):
               sys.stdout.reconfigure(line_buffering=True)
@@ -116,115 +114,20 @@ jobs:
               if os.path.isdir(os.path.join(candidate, "pulsar")) and candidate not in sys.path:
                   sys.path.insert(0, candidate)
 
-          FROZEN_TS = 1766788200000
-          CANDLES_URL = "https://public.coindcx.com/market_data/candles/"
-          DEFAULT_PAIRS = {
-              "BTC": "B-BTC_USDT",
-              "ETH": "B-ETH_USDT",
-              "SOL": "B-SOL_USDT",
-          }
-          _FEED_LOGGED = set()
-          _DISCOVERY_DONE = False
-
-          def _scrub_frozen_state(obj):
-              if isinstance(obj, dict):
-                  changed = False
-                  for k, v in list(obj.items()):
-                      if isinstance(v, (int, float)) and int(v) == FROZEN_TS:
-                          obj[k] = 0
-                          changed = True
-                      elif isinstance(v, (dict, list)):
-                          if _scrub_frozen_state(v):
-                              changed = True
-                  return changed
-              if isinstance(obj, list):
-                  changed = False
-                  for idx, v in enumerate(obj):
-                      if isinstance(v, (int, float)) and int(v) == FROZEN_TS:
-                          obj[idx] = 0
-                          changed = True
-                      elif isinstance(v, (dict, list)):
-                          if _scrub_frozen_state(v):
-                              changed = True
-                  return changed
-              return False
-
-          for state_path in glob.glob("data/**/*.json", recursive=True) + glob.glob("data/*.json"):
-              try:
-                  with open(state_path, "r", encoding="utf-8") as f:
-                      data = json.load(f)
-                  if _scrub_frozen_state(data):
-                      with open(state_path, "w", encoding="utf-8") as f:
-                          json.dump(data, f, indent=2)
-                      print(f"[STATE-SCRUB] Cleared frozen ts in {state_path}", flush=True)
-              except Exception:
-                  pass
-
           from pulsar.config import PulsarConfig
           from pulsar.orchestrator import PulsarOrchestrator
+          from pulsar.runtime_fixes import (
+              auto_close_open_positions,
+              fetch_live_candles_with_retry,
+              format_positions_with_expiry,
+              normalize_positions_by_contract,
+              render_eod_png,
+              send_telegram_photo,
+              send_telegram_text,
+              summarize_session,
+          )
 
-          def is_candle_stale(timestamp_ms, max_age_minutes=15.0):
-              if not timestamp_ms or int(timestamp_ms) == FROZEN_TS:
-                  return True
-              age_minutes = (time.time() * 1000.0 - float(timestamp_ms)) / 60000.0
-              return age_minutes > max_age_minutes
-
-          def fetch_live_candles(symbol, interval="1m", limit=50, timeout=10.0):
-              pair = DEFAULT_PAIRS.get(symbol.upper(), f"B-{symbol.upper()}_USDT")
-              params = {
-                  "pair": pair,
-                  "interval": interval,
-                  "limit": min(max(int(limit), 1), 1000),
-              }
-              try:
-                  resp = requests.get(CANDLES_URL, params=params, timeout=timeout)
-                  status = resp.status_code
-                  resp.raise_for_status()
-                  payload = resp.json()
-              except Exception as exc:
-                  key = f"err:{symbol}"
-                  if key not in _FEED_LOGGED:
-                      _FEED_LOGGED.add(key)
-                      print(f"[LIVE-FEED] {symbol} ({pair}) fetch failed: {exc}", flush=True)
-                  return []
-
-              rows = payload if isinstance(payload, list) else payload.get("data", [])
-              if not isinstance(rows, list) or not rows:
-                  key = f"empty:{symbol}:{status}"
-                  if key not in _FEED_LOGGED:
-                      _FEED_LOGGED.add(key)
-                      print(f"[LIVE-FEED] {symbol} ({pair}) HTTP {status} empty payload", flush=True)
-                  return []
-
-              normalized = []
-              for row in rows:
-                  if not isinstance(row, dict):
-                      continue
-                  ts = row.get("time") or row.get("timestamp_ms") or row.get("t")
-                  if ts is None:
-                      continue
-                  normalized.append(
-                      {
-                          "timestamp_ms": int(ts),
-                          "open": float(row.get("open", 0.0)),
-                          "high": float(row.get("high", 0.0)),
-                          "low": float(row.get("low", 0.0)),
-                          "close": float(row.get("close", 0.0)),
-                          "volume": float(row.get("volume", 0.0)),
-                      }
-                  )
-
-              normalized.sort(key=lambda item: item["timestamp_ms"])
-              key = f"ok:{symbol}:{normalized[-1]['timestamp_ms']}"
-              if key not in _FEED_LOGGED:
-                  _FEED_LOGGED.add(key)
-                  print(
-                      f"[LIVE-FEED] {symbol} ({pair}) HTTP {status} rows={len(normalized)} "
-                      f"latest_ts={normalized[-1]['timestamp_ms']} close={normalized[-1]['close']}",
-                      flush=True,
-                  )
-              return normalized
-
+          SYMBOLS = ("BTC", "ETH", "SOL")
           token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
           group_id = os.environ.get("TELEGRAM_GROUP_ID", "").strip()
           chat_id = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
@@ -269,263 +172,104 @@ jobs:
           ]
           orch = PulsarOrchestrator() if not params else PulsarOrchestrator(cfg)
 
-          def _collect_targets(root):
-              found = []
-              seen = set()
-              queue = [root]
-              while queue:
-                  cur = queue.pop(0)
-                  if cur is None or id(cur) in seen:
-                      continue
-                  seen.add(id(cur))
-                  found.append(cur)
-                  for attr in (
-                      "exec_bot", "market_data", "data_client", "feed",
-                      "client", "coindcx", "exchange", "alpha_bots", "scout_bot", "chain_bot",
-                  ):
-                      sub = getattr(cur, attr, None)
-                      if isinstance(sub, dict):
-                          for v in sub.values():
-                              if hasattr(v, "__dict__") and id(v) not in seen:
-                                  queue.append(v)
-                      elif isinstance(sub, (list, tuple)):
-                          for v in sub:
-                              if hasattr(v, "__dict__") and id(v) not in seen:
-                                  queue.append(v)
-                      elif hasattr(sub, "__dict__") and id(sub) not in seen:
-                          queue.append(sub)
-              return found
-
-          def _find_frozen_paths(val, path="", depth=0, out=None):
-              if out is None:
-                  out = []
-              if depth > 4:
-                  return out
-              if isinstance(val, (int, float)) and int(val) == FROZEN_TS:
-                  out.append(path or "<root>")
-              elif isinstance(val, dict):
-                  for k, v in val.items():
-                      _find_frozen_paths(v, f"{path}.{k}" if path else str(k), depth + 1, out)
-              elif isinstance(val, (list, tuple)):
-                  for idx, v in enumerate(val[:25]):
-                      _find_frozen_paths(v, f"{path}[{idx}]", depth + 1, out)
-              return out
-
-          def _discover_frozen_holders(root):
-              global _DISCOVERY_DONE
-              if _DISCOVERY_DONE:
-                  return
-              _DISCOVERY_DONE = True
-              hits = []
-              for obj in _collect_targets(root):
-                  obj_name = type(obj).__name__
-                  d = getattr(obj, "__dict__", None)
-                  if not isinstance(d, dict):
-                      continue
-                  for k, v in d.items():
-                      paths = _find_frozen_paths(v, k, 0, [])
-                      if paths:
-                          hits.append(f"{obj_name}:{','.join(paths[:6])}")
-              print("[FROZEN-DISCOVERY]", hits or "none", flush=True)
-
-          def _replace_frozen_recursive(val, replacement_ts, replacement_close=None):
-              if isinstance(val, dict):
-                  changed = False
-                  for k, v in list(val.items()):
-                      if isinstance(v, (int, float)) and int(v) == FROZEN_TS:
-                          val[k] = int(replacement_ts)
-                          changed = True
-                      elif isinstance(v, (dict, list)):
-                          if _replace_frozen_recursive(v, replacement_ts, replacement_close):
-                              changed = True
-                  if changed and replacement_close is not None and "close" in val:
-                      val["close"] = float(replacement_close)
-                  return changed
-              if isinstance(val, list):
-                  changed = False
-                  for idx, v in enumerate(val):
-                      if isinstance(v, (int, float)) and int(v) == FROZEN_TS:
-                          val[idx] = int(replacement_ts)
-                          changed = True
-                      elif isinstance(v, (dict, list)):
-                          if _replace_frozen_recursive(v, replacement_ts, replacement_close):
-                              changed = True
-                  return changed
-              return False
-
-          class _CandleRecord(dict):
-              def __getattr__(self, name: str):
-                  if name in self:
-                      return self[name]
-                  if name == "timestamp_ms":
-                      for k in ("timestamp_ms", "ts_ms", "time", "t", "timestamp"):
-                          if k in self and self[k] is not None:
-                              return self[k]
-                      return 0
-                  raise AttributeError(name)
-
-          def _normalize_candles(candles):
-              if not isinstance(candles, list):
-                  return candles
-              out = []
-              for c in candles:
-                  if isinstance(c, dict) and not isinstance(c, _CandleRecord):
-                      rec = _CandleRecord(c)
-                      if "timestamp_ms" not in rec:
-                          for k in ("ts_ms", "time", "t", "timestamp"):
-                              if k in rec:
-                                  rec["timestamp_ms"] = rec[k]
-                                  break
-                      out.append(rec)
-                  else:
-                      out.append(c)
-              return out
-
-          def _sync_ts_containers(obj, coin, latest_ts, latest_close, norm_bars):
-              if obj is None:
-                  return
-              for attr in ("last_candle_ts", "candle_ts", "closed_ts_map", "last_closed_ts"):
-                  d = getattr(obj, attr, None)
-                  if isinstance(d, dict):
-                      if coin in d or attr == "last_candle_ts":
-                          d[coin] = int(latest_ts)
-              q = getattr(obj, "latest_quotes", None)
-              if isinstance(q, dict) and latest_close is not None:
-                  q[coin] = float(latest_close)
-              for attr in ("candles_by_symbol", "candles_map", "history"):
-                  m = getattr(obj, attr, None)
-                  if isinstance(m, dict) and (coin in m or attr == "candles_by_symbol"):
-                      m[coin] = norm_bars
-              d_obj = getattr(obj, "__dict__", None)
-              if isinstance(d_obj, dict):
-                  for k, v in list(d_obj.items()):
-                      if isinstance(v, (int, float)) and int(v) == FROZEN_TS:
-                          setattr(obj, k, int(latest_ts))
-                      elif isinstance(v, (dict, list)):
-                          _replace_frozen_recursive(v, int(latest_ts), latest_close)
-
-          def _refresh_live_feed(force: bool = False) -> None:
-              _discover_frozen_holders(orch)
+          def _refresh_all_symbols() -> dict:
               ts_map = getattr(orch, "last_candle_ts", None)
-              coins = list(ts_map.keys()) if isinstance(ts_map, dict) and ts_map else ["BTC", "ETH", "SOL"]
               if not isinstance(ts_map, dict):
                   ts_map = {}
                   setattr(orch, "last_candle_ts", ts_map)
+              quotes = getattr(orch, "latest_quotes", None)
+              if not isinstance(quotes, dict):
+                  quotes = {}
+                  setattr(orch, "latest_quotes", quotes)
 
-              targets = _collect_targets(orch)
+              fetched = {}
+              for coin in SYMBOLS:
+                  bars = fetch_live_candles_with_retry(coin, interval="1m", limit=50, retries=2)
+                  if bars:
+                      ts_map[coin] = int(bars[-1]["timestamp_ms"])
+                      quotes[coin] = float(bars[-1]["close"])
+                      fetched[coin] = bars
+              return fetched
 
-              for coin in coins:
-                  existing_ts = ts_map.get(coin)
-                  if not force and existing_ts and not is_candle_stale(existing_ts):
-                      continue
-                  bars = fetch_live_candles(coin, interval="1m", limit=50)
-                  if not bars:
-                      continue
-                  norm = _normalize_candles(bars)
-                  latest_ts = int(norm[-1].get("timestamp_ms") or norm[-1].get("time") or 0)
-                  latest_close = norm[-1].get("close")
-                  if latest_ts:
-                      for t_obj in targets:
-                          _sync_ts_containers(t_obj, coin, latest_ts, latest_close, norm)
-
-          mode = os.environ.get("RUN_MODE", "loop").strip()
-          loop_minutes = max(0, min(345, int(os.environ.get("LOOP_MINUTES", "120") or "120")))
-          poll_seconds = max(5, int(os.environ.get("POLL_SECONDS", "60") or "60"))
-
-          def ping(msg: str) -> None:
-              if token and target:
-                  try:
-                      r = requests.post(
-                          f"https://api.telegram.org/bot{token}/sendMessage",
-                          json={"chat_id": target, "text": msg},
-                          timeout=15,
-                      )
-                      print(f"[TELEGRAM] HTTP {r.status_code} -> {r.text[:180]}", flush=True)
-                  except Exception as exc:
-                      print(f"[TELEGRAM] ERROR -> {exc}", flush=True)
-
-          def log_diag(tag: str = "AUTO-DIAG") -> None:
+          def _run_cycle() -> bool:
+              fetched = _refresh_all_symbols()
               exec_bot = getattr(orch, "exec_bot", None)
-              candle_ts = getattr(orch, "last_candle_ts", {}) or {}
-              now_ms = int(time.time() * 1000)
-              stale_info = {}
-              for coin, ts in candle_ts.items():
-                  try:
-                      age_min = round((now_ms - int(ts)) / 60000.0, 1)
-                      iso = datetime.fromtimestamp(int(ts) / 1000.0, tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-                      stale_info[coin] = f"{iso} ({age_min}m old)"
-                  except Exception:
-                      stale_info[coin] = str(ts)
-              print(
-                  f"[{tag}]",
-                  "mode=", getattr(getattr(cfg, "pulsar", None), "mode", None),
-                  "quotes=", len(getattr(orch, "latest_quotes", {}) or {}),
-                  "candle_age=", stale_info,
-                  "trades=", getattr(exec_bot, "trades_taken", None),
-                  "positions=", list((getattr(exec_bot, "positions", {}) or {}).keys()),
-                  "loss=", getattr(exec_bot, "daily_loss_track", 0.0),
-                  "profit=", getattr(exec_bot, "daily_profit_track", 0.0),
-                  flush=True,
-              )
+              if exec_bot is not None:
+                  normalize_positions_by_contract(exec_bot)
 
-          def run_cycle() -> bool:
-              _refresh_live_feed(force=True)
-              for attr in ("candles", "latest_candles", "_candles"):
-                  if hasattr(orch, attr):
-                      val = getattr(orch, attr)
-                      if isinstance(val, list):
-                          setattr(orch, attr, _normalize_candles(val))
-              ran_step = False
+              if len(fetched) == 0:
+                  print("[LIVE-FEED] All symbols empty on cycle; skipping entry, keeping SL/TP watch", flush=True)
+                  return True
+
               for name in ("step_once", "run_once", "tick", "cycle"):
                   fn = getattr(orch, name, None)
                   if callable(fn):
                       fn()
-                      ran_step = True
-                      break
-              if not ran_step:
-                  orch.run()
-                  _refresh_live_feed(force=True)
-                  return False
-              _refresh_live_feed(force=True)
-              return True
+                      return True
+              orch.run()
+              return False
+
+          mode = os.environ.get("RUN_MODE", "loop").strip()
+          loop_minutes = max(0, min(345, int(os.environ.get("LOOP_MINUTES", "120") or "120")))
+          poll_seconds = max(5, int(os.environ.get("POLL_SECONDS", "60") or "60"))
+          session_id = getattr(orch, "session_id", f"PULSAR-{int(time.time())}")
+          session_notes = []
+
+          send_telegram_text(
+              token,
+              target,
+              f"Pulsar AUTO {mode} started ({loop_minutes}m, poll {poll_seconds}s) — Session {session_id}",
+          )
 
           if mode != "loop" or loop_minutes == 0:
-              run_cycle()
-              log_diag()
+              _run_cycle()
           else:
-              session_id = getattr(orch, "session_id", "pulsar-session")
               deadline = time.monotonic() + (loop_minutes * 60)
-              ping(f"Pulsar AUTO loop started ({loop_minutes}m, poll {poll_seconds}s) — Session {session_id}")
               cycle = 0
               while time.monotonic() < deadline and not getattr(orch, "stop_requested", False):
                   cycle += 1
-                  has_step = run_cycle()
-                  if cycle == 1 or cycle % 15 == 0:
-                      log_diag(f"AUTO-LOOP-{cycle}")
+                  has_step = _run_cycle()
                   if not has_step:
                       break
                   rem = deadline - time.monotonic()
                   if rem <= 0:
                       break
                   time.sleep(min(poll_seconds, rem))
-              exec_bot = getattr(orch, "exec_bot", None)
-              ping(
-                  f"Pulsar AUTO loop finished — Session {session_id} | "
-                  f"trades={getattr(exec_bot, 'trades_taken', None)} | "
-                  f"open={list((getattr(exec_bot, 'positions', {}) or {}).keys())}"
+
+          latest_quotes = getattr(orch, "latest_quotes", {}) or {}
+          closed_at_eod = auto_close_open_positions(orch, latest_quotes, reason="SESSION_CUTOFF")
+          if closed_at_eod:
+              session_notes.append(f"Auto-squared off {len(closed_at_eod)} open leg(s) at session cutoff.")
+
+          summary = summarize_session(orch, session_id=session_id, extra_notes=session_notes)
+          os.makedirs("data/reports", exist_ok=True)
+          eod_png_path = os.path.join("data", "reports", f"{session_id}_eod.png")
+          render_eod_png(summary, eod_png_path)
+
+          caption = (
+              f"EOD Report — {session_id} | Trades: {summary['trades_taken']} | "
+              f"Cash Left: INR {summary['cash_left']:,.2f} | Net PnL: INR {summary['net_pnl']:+,.2f}"
+          )
+          sent_photo = send_telegram_photo(token, target, eod_png_path, caption=caption)
+          if not sent_photo:
+              expiry_lines = format_positions_with_expiry(summary["open_positions"])
+              send_telegram_text(
+                  token,
+                  target,
+                  caption + ("\nOpen: " + ", ".join(expiry_lines) if expiry_lines else "\nOpen: none"),
               )
           EOF
 
       - name: Save Pulsar state (cache)
         if: always()
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v5
         with:
           path: data
           key: pulsar-state-${{ github.ref_name }}-${{ github.run_id }}
 
       - name: Upload Pulsar state artifact (backup)
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: pulsar-state-${{ github.run_id }}
           path: data
