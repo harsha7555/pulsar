@@ -28,8 +28,9 @@ class _DummyNotifier:
         self.messages: list[str] = []
         self.callbacks: list[tuple[str, str]] = []
 
-    def send_text(self, text: str) -> None:
+    def send_text(self, text: str, reply_markup=None, dedupe_key=None) -> bool:
         self.messages.append(text)
+        return True
 
     def notify_scheduled(self, start_lbl: str, end_lbl: str) -> None:
         self.messages.append(f"scheduled:{start_lbl}->{end_lbl}")
@@ -138,16 +139,23 @@ class TestPulsarOrchestrator(unittest.TestCase):
         )
         pid = orch._queue_pending(decision, 95000.0, candles)
 
+        # AUTO mode rejects manual confirmations and /buy commands.
         orch.handle_action(_make_action("confirm_yes", pid, "cb-1"))
-        self.assertEqual(orch.exec_bot.trades_taken, 1)
-        self.assertIn("BTC", orch.exec_bot.positions)
-
-        orch.handle_action(_make_action("command", "/exit BTC", "cb-2"))
+        self.assertEqual(orch.exec_bot.trades_taken, 0)
         self.assertNotIn("BTC", orch.exec_bot.positions)
 
         for i in range(12):
             orch.handle_action(_make_action("command", "/buy BTC CE", f"cb-{i}"))
+        self.assertEqual(orch.exec_bot.trades_taken, 0)
         self.assertLessEqual(orch.exec_bot.trades_taken, 10)
+
+        # Bot-led execution still opens and closes positions.
+        pos = orch._safe_open_position(contract, 95000.0, "AUTO CE signal", candles, allocation=10000.0)
+        self.assertEqual(orch.exec_bot.trades_taken, 1)
+        self.assertIn("BTC", orch.exec_bot.positions)
+        orch._exit_positions("BTC", "Target hit")
+        self.assertNotIn("BTC", orch.exec_bot.positions)
+        self.assertIsNotNone(pos)
 
     def test_png_card_renders_with_candles_and_overlay(self) -> None:
         candles = _make_candles(24)
