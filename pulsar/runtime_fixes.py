@@ -16,7 +16,42 @@ DEFAULT_PAIRS = {
     "SOL": "B-SOL_USDT",
 }
 EXPIRY_RE = re.compile(r"-(\d{2}[A-Z]{3}\d{2})-")
+SYMBOL_RE = re.compile(r"contract_symbol='([^']+)'")
 STALE_TS_MS = 1766788200000
+
+
+def extract_contract_symbol(contract_or_pos: Any) -> str:
+    if isinstance(contract_or_pos, dict):
+        raw = (
+            contract_or_pos.get("contract_symbol")
+            or contract_or_pos.get("contract")
+            or contract_or_pos.get("symbol")
+            or ""
+        )
+        return extract_contract_symbol(raw)
+    if contract_or_pos is not None and not isinstance(contract_or_pos, str):
+        sym = getattr(contract_or_pos, "contract_symbol", None) or getattr(contract_or_pos, "symbol", None)
+        if sym:
+            return str(sym).upper()
+    text = str(contract_or_pos or "").strip()
+    match = SYMBOL_RE.search(text)
+    if match:
+        return match.group(1).upper()
+    return text.upper()
+
+
+def _load_font(size: int) -> ImageFont.ImageFont:
+    candidates = (
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    )
+    for path in candidates:
+        if os.path.isfile(path):
+            try:
+                return ImageFont.truetype(path, size=size)
+            except Exception:
+                pass
+    return ImageFont.load_default()
 
 
 def sanitize_timestamp_ms(ts: Any, fallback_ms: int | None = None) -> int:
@@ -30,15 +65,16 @@ def sanitize_timestamp_ms(ts: Any, fallback_ms: int | None = None) -> int:
     return val * 1000 if val < 10_000_000_000 else val
 
 
-def parse_contract_expiry(contract: str, now_utc: datetime | None = None) -> dict[str, Any]:
+def parse_contract_expiry(contract: Any, now_utc: datetime | None = None) -> dict[str, Any]:
+    symbol = extract_contract_symbol(contract)
     now = now_utc or datetime.now(timezone.utc)
-    match = EXPIRY_RE.search((contract or "").upper())
+    match = EXPIRY_RE.search(symbol)
     if not match:
         return {"expiry_code": "N/A", "expiry_iso": "N/A", "hours_left": None, "dte": None}
 
     code = match.group(1)
     try:
-        exp_dt = datetime.strptime(code, "%d%b%y").replace(hour=12, minute=0, second=0, tzinfo=timezone.utc)
+        exp_dt = datetime.strptime(code, "%d%b%y").replace(hour=17, minute=30, second=0, tzinfo=timezone.utc)
         delta_hours = round((exp_dt - now).total_seconds() / 3600.0, 1)
         dte = max(0, (exp_dt.date() - now.date()).days)
         return {
@@ -51,11 +87,12 @@ def parse_contract_expiry(contract: str, now_utc: datetime | None = None) -> dic
         return {"expiry_code": code, "expiry_iso": code, "hours_left": None, "dte": None}
 
 
-def format_expiry_tag(contract: str) -> str:
-    info = parse_contract_expiry(contract)
+def format_expiry_tag(contract: Any) -> str:
+    symbol = extract_contract_symbol(contract)
+    info = parse_contract_expiry(symbol)
     if info["hours_left"] is None:
-        return f"{contract} (exp: {info['expiry_iso']})"
-    return f"{contract} (exp: {info['expiry_iso']}, {info['hours_left']:.1f}h)"
+        return f"{symbol} (exp: {info['expiry_iso']})"
+    return f"{symbol} (exp: {info['expiry_iso']}, {info['hours_left']:.1f}h)"
 
 
 def fetch_live_candles_with_retry(
@@ -66,11 +103,7 @@ def fetch_live_candles_with_retry(
     retries: int = 2,
 ) -> list[dict[str, Any]]:
     pair = DEFAULT_PAIRS.get(symbol.upper(), f"B-{symbol.upper()}_USDT")
-    params = {
-        "pair": pair,
-        "interval": interval,
-        "limit": min(max(int(limit), 1), 1000),
-    }
+    params = {"pair": pair, "interval": interval, "limit": min(max(int(limit), 1), 1000)}
     for attempt in range(retries + 1):
         try:
             resp = requests.get(CANDLES_URL, params=params, timeout=timeout)
@@ -127,15 +160,11 @@ def normalize_positions_by_contract(exec_bot: Any) -> dict[str, Any]:
 
     rebuilt: dict[str, Any] = {}
     for key, pos in positions.items():
+        symbol = extract_contract_symbol(pos) or extract_contract_symbol(key)
         if isinstance(pos, dict):
-            contract = pos.get("contract") or pos.get("symbol")
-        else:
-            contract = getattr(pos, "contract", None) or getattr(pos, "symbol", None)
-        final_key = str(contract or key)
-        if isinstance(pos, dict):
-            pos.setdefault("contract", final_key)
-            pos.setdefault("expiry", parse_contract_expiry(final_key))
-        rebuilt[final_key] = pos
+            pos.setdefault("contract", symbol)
+            pos.setdefault("expiry", parse_contract_expiry(symbol))
+        rebuilt[symbol] = pos
 
     exec_bot.positions = rebuilt
     return rebuilt
@@ -161,6 +190,14 @@ def _extract_spot_ltp(latest_quotes: dict[str, Any], coin: str) -> float | None:
     return None
 
 
+def _read_cash(exec_bot: Any, fallback_initial: float = 100000.0) -> float:
+    for attr in ("cash_balance", "cash_inr", "available_cash_inr", "cash"):
+        val = getattr(exec_bot, attr, None)
+        if isinstance(val, (int, float)):
+            return float(val)
+    return float(fallback_initial)
+
+
 def auto_close_open_positions(
     orch: Any,
     latest_quotes: dict[str, Any],
@@ -184,12 +221,14 @@ def auto_close_open_positions(
     latest_candles = getattr(orch, "latest_candles", {}) or {}
     has_premium_fn = callable(getattr(exec_bot, "current_premium_inr", None))
     has_close_fn = callable(getattr(exec_bot, "close_position", None))
+    initial_cap = float(getattr(getattr(getattr(orch, "cfg", None), "pulsar", None), "initial_capital_inr", 100000.0) or 100000.0)
 
-    cash = float(getattr(exec_bot, "cash_balance", getattr(exec_bot, "cash", 0.0)) or 0.0)
+    cash = _read_cash(exec_bot, fallback_initial=initial_cap)
     realized_pnl = 0.0
 
     for contract, pos in list(positions.items()):
-        coin = contract.split("-")[0].upper() if "-" in contract else contract.upper()
+        symbol = extract_contract_symbol(contract)
+        coin = symbol.split("-")[0].upper() if "-" in symbol else symbol.upper()
         spot_ltp = _extract_spot_ltp(latest_quotes, coin)
 
         entry_prem = float(
@@ -198,9 +237,14 @@ def auto_close_open_positions(
             else (getattr(pos, "entry_premium_inr", 0.0) or getattr(pos, "premium", 0.0) or 0.0)
         )
         entry_cost = float(
-            (pos.get("total_cost") or pos.get("cost") or entry_prem)
+            (pos.get("total_cost_inr") or pos.get("total_cost") or pos.get("cost") or entry_prem)
             if isinstance(pos, dict)
-            else (getattr(pos, "total_cost", 0.0) or getattr(pos, "cost", 0.0) or entry_prem)
+            else (
+                getattr(pos, "total_cost_inr", 0.0)
+                or getattr(pos, "total_cost", 0.0)
+                or getattr(pos, "cost", 0.0)
+                or entry_prem
+            )
         )
         qty = float(
             (pos.get("quantity") or pos.get("lots") or 1.0)
@@ -218,27 +262,20 @@ def auto_close_open_positions(
 
         if has_close_fn:
             try:
-                exec_bot.close_position(contract, mark_prem, reason, latest_candles.get(coin, ()))
-                closed_records.append(
-                    {
-                        "contract": contract,
-                        "expiry": parse_contract_expiry(contract),
-                        "reason": reason,
-                        "pnl": round((mark_prem * qty) - entry_cost, 2) if mark_prem else 0.0,
-                        "closed_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
-                    }
-                )
-                continue
-            except Exception as exc:
-                print(f"[EOD close fallback {contract}] {exc}", flush=True)
+                exec_bot.close_position(symbol, mark_prem, reason, latest_candles.get(coin, ()))
+            except Exception:
+                try:
+                    exec_bot.close_position(coin, mark_prem, reason, latest_candles.get(coin, ()))
+                except Exception as exc:
+                    print(f"[EOD close fallback {symbol}] {exc}", flush=True)
 
         exit_val = round(mark_prem * qty, 2) if mark_prem > 0 else entry_cost
         pnl = round(exit_val - entry_cost, 2)
         cash += max(0.0, exit_val)
         realized_pnl += pnl
         record = {
-            "contract": contract,
-            "expiry": parse_contract_expiry(contract),
+            "contract": symbol,
+            "expiry": parse_contract_expiry(symbol),
             "reason": reason,
             "pnl": pnl,
             "closed_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
@@ -247,13 +284,11 @@ def auto_close_open_positions(
         closed_records.append(record)
         positions.pop(contract, None)
 
-    if not has_close_fn:
-        if hasattr(exec_bot, "cash_balance"):
-            exec_bot.cash_balance = round(cash, 2)
-        if hasattr(exec_bot, "daily_profit_track"):
-            exec_bot.daily_profit_track = round(
-                float(getattr(exec_bot, "daily_profit_track", 0.0) or 0.0) + realized_pnl, 2
-            )
+    for attr in ("cash_balance", "cash_inr", "available_cash_inr"):
+        if hasattr(exec_bot, attr) and float(getattr(exec_bot, attr, 0.0) or 0.0) <= 0.0:
+            setattr(exec_bot, attr, round(cash, 2))
+    if hasattr(exec_bot, "realized_pnl_inr") and float(getattr(exec_bot, "realized_pnl_inr", 0.0) or 0.0) == 0.0:
+        exec_bot.realized_pnl_inr = round(realized_pnl, 2)
     return closed_records
 
 
@@ -263,8 +298,14 @@ def summarize_session(orch: Any, session_id: str, extra_notes: list[str] | None 
     closed_trades = list(getattr(exec_bot, "closed_trades", []) or []) if exec_bot is not None else []
     wins = sum(1 for t in closed_trades if float(t.get("pnl", 0.0)) > 0)
     losses = sum(1 for t in closed_trades if float(t.get("pnl", 0.0)) < 0)
-    net_pnl = round(sum(float(t.get("pnl", 0.0)) for t in closed_trades), 2)
-    cash_left = float(getattr(exec_bot, "cash_balance", getattr(exec_bot, "cash", 0.0)) or 0.0) if exec_bot else 0.0
+    realized_attr = getattr(exec_bot, "realized_pnl_inr", None) if exec_bot is not None else None
+    net_pnl = round(
+        float(realized_attr) if isinstance(realized_attr, (int, float)) and float(realized_attr) != 0.0
+        else sum(float(t.get("pnl", 0.0)) for t in closed_trades),
+        2,
+    )
+    initial_cap = float(getattr(getattr(getattr(orch, "cfg", None), "pulsar", None), "initial_capital_inr", 100000.0) or 100000.0)
+    cash_left = _read_cash(exec_bot, fallback_initial=initial_cap) if exec_bot is not None else initial_cap
     trades_taken = int(getattr(exec_bot, "trades_taken", len(closed_trades) + len(positions)) or 0) if exec_bot else 0
 
     notes = list(extra_notes or [])
@@ -289,11 +330,14 @@ def render_eod_png(summary: dict[str, Any], out_path: str) -> str:
     width, height = 1080, 720
     img = Image.new("RGB", (width, height), color=(15, 20, 30))
     draw = ImageDraw.Draw(img)
-    font = ImageFont.load_default()
+    title_font = _load_font(28)
+    label_font = _load_font(18)
+    value_font = _load_font(26)
+    body_font = _load_font(20)
 
-    draw.rectangle([24, 24, width - 24, 96], fill=(24, 34, 52), outline=(64, 156, 255), width=2)
-    draw.text((44, 48), f"PULSAR EOD REPORT — {summary['session_id']}", fill=(240, 246, 255), font=font)
-    draw.text((780, 52), summary["generated_utc"], fill=(150, 175, 205), font=font)
+    draw.rectangle([24, 24, width - 24, 98], fill=(24, 34, 52), outline=(64, 156, 255), width=2)
+    draw.text((44, 46), f"PULSAR EOD — {summary['session_id']}", fill=(240, 246, 255), font=title_font)
+    draw.text((770, 52), summary["generated_utc"], fill=(150, 175, 205), font=label_font)
 
     metrics = [
         ("TRADES TAKEN", str(summary["trades_taken"])),
@@ -304,30 +348,30 @@ def render_eod_png(summary: dict[str, Any], out_path: str) -> str:
     box_w = 236
     for idx, (label, val) in enumerate(metrics):
         x0 = 24 + idx * (box_w + 28)
-        draw.rectangle([x0, 120, x0 + box_w, 225], fill=(22, 30, 45), outline=(52, 70, 98), width=1)
-        draw.text((x0 + 16, 138), label, fill=(140, 165, 195), font=font)
+        draw.rectangle([x0, 122, x0 + box_w, 232], fill=(22, 30, 45), outline=(52, 70, 98), width=1)
+        draw.text((x0 + 16, 138), label, fill=(140, 165, 195), font=label_font)
         color = (72, 220, 145) if "NET PNL" in label and summary["net_pnl"] >= 0 else (245, 248, 252)
         if "NET PNL" in label and summary["net_pnl"] < 0:
             color = (255, 105, 105)
-        draw.text((x0 + 16, 176), val, fill=color, font=font)
+        draw.text((x0 + 16, 178), val, fill=color, font=value_font)
 
-    draw.rectangle([24, 252, width - 24, 505], fill=(20, 27, 40), outline=(52, 70, 98), width=1)
-    draw.text((44, 270), "CLOSED & AUTO-SQUARED-OFF CONTRACTS (WITH EXPIRY)", fill=(130, 195, 255), font=font)
-    y = 304
-    for trade in summary["closed_trades"][-8:]:
-        tag = format_expiry_tag(str(trade.get("contract", "UNKNOWN")))
-        line = f"- {tag} | {trade.get('reason', 'CLOSED')} | PnL: INR {float(trade.get('pnl', 0.0)):+,.2f}"
-        draw.text((44, y), line[:115], fill=(225, 232, 242), font=font)
-        y += 23
+    draw.rectangle([24, 256, width - 24, 514], fill=(20, 27, 40), outline=(52, 70, 98), width=1)
+    draw.text((44, 274), "CLOSED & AUTO-SQUARED-OFF CONTRACTS", fill=(130, 195, 255), font=label_font)
+    y = 310
+    for trade in summary["closed_trades"][-7:]:
+        tag = format_expiry_tag(trade.get("contract", "UNKNOWN"))
+        line = f"• {tag}  |  {trade.get('reason', 'CLOSED')}  |  PnL: INR {float(trade.get('pnl', 0.0)):+,.2f}"
+        draw.text((44, y), line[:96], fill=(225, 232, 242), font=body_font)
+        y += 28
     if not summary["closed_trades"]:
-        draw.text((44, 304), "- No trades closed during this session.", fill=(165, 178, 196), font=font)
+        draw.text((44, 310), "• No trades closed during this session.", fill=(165, 178, 196), font=body_font)
 
-    draw.rectangle([24, 530, width - 24, height - 24], fill=(20, 27, 40), outline=(52, 70, 98), width=1)
-    draw.text((44, 548), "WHAT HAPPENED", fill=(255, 200, 90), font=font)
-    y = 582
-    for note in summary["notes"][-4:]:
-        draw.text((44, y), f"- {note}"[:115], fill=(215, 224, 236), font=font)
-        y += 24
+    draw.rectangle([24, 538, width - 24, height - 24], fill=(20, 27, 40), outline=(52, 70, 98), width=1)
+    draw.text((44, 556), "WHAT HAPPENED", fill=(255, 200, 90), font=label_font)
+    y = 592
+    for note in summary["notes"][-3:]:
+        draw.text((44, y), f"• {note}"[:96], fill=(215, 224, 236), font=body_font)
+        y += 30
 
     os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
     img.save(out_path, format="PNG")
