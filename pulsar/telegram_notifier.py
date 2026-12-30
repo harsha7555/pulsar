@@ -69,7 +69,12 @@ class TelegramNotifier:
         except Exception:
             return str(path)
 
-    def send_text(self, text: str, reply_markup: dict[str, Any] | None = None, dedupe_key: str | None = None) -> bool:
+    def send_text(
+        self,
+        text: str,
+        reply_markup: dict[str, Any] | None = None,
+        dedupe_key: str | None = None,
+    ) -> bool:
         target = self._target_chat_id()
         if not self.bot_token or not target:
             return False
@@ -121,6 +126,29 @@ class TelegramNotifier:
         except Exception as exc:
             print(f"[Telegram send_photo error] {exc}")
             return False
+
+    def send_png(
+        self,
+        photo_path: str | Path,
+        caption: str = "",
+        inline_buttons: Any = None,
+        reply_markup: dict[str, Any] | None = None,
+        dedupe_key: str | None = None,
+        **_kwargs: Any,
+    ) -> bool:
+        """Compatibility wrapper expected by ExecReporterBot._emit_png."""
+        markup = reply_markup
+        if markup is None and inline_buttons and not (self.auto_mode and self.disable_manual_buttons):
+            if isinstance(inline_buttons, dict):
+                markup = inline_buttons
+            else:
+                markup = {"inline_keyboard": inline_buttons}
+        return self.send_photo(
+            photo_path=photo_path,
+            caption=caption,
+            reply_markup=markup,
+            dedupe_key=dedupe_key,
+        )
 
     def notify_scheduled(self, start_lbl: str, end_lbl: str) -> None:
         self.send_text(
