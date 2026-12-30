@@ -133,11 +133,28 @@ def format_positions_with_expiry(positions: dict[str, Any]) -> list[str]:
     return [format_expiry_tag(contract) for contract in positions.keys()]
 
 
+def _extract_spot_ltp(latest_quotes: dict[str, Any], coin: str) -> float | None:
+    raw = latest_quotes.get(coin)
+    if raw is None:
+        return None
+    if isinstance(raw, (int, float)):
+        return float(raw)
+    ltp = getattr(raw, "ltp", None)
+    if isinstance(ltp, (int, float)):
+        return float(ltp)
+    if isinstance(raw, dict):
+        for k in ("ltp", "close", "price"):
+            if raw.get(k) is not None:
+                return float(raw[k])
+    return None
+
+
 def auto_close_open_positions(
     orch: Any,
-    latest_quotes: dict[str, float],
+    latest_quotes: dict[str, Any],
     reason: str = "SESSION_CUTOFF",
 ) -> list[dict[str, Any]]:
+    """Square off open paper positions using ExecReporterBot.current_premium_inr() when available."""
     exec_bot = getattr(orch, "exec_bot", None)
     if exec_bot is None:
         return []
@@ -152,34 +169,81 @@ def auto_close_open_positions(
         closed_log = []
         setattr(exec_bot, "closed_trades", closed_log)
 
+    usd_inr_rate = float(getattr(orch, "usd_inr_rate", 85.0) or 85.0)
+    latest_candles = getattr(orch, "latest_candles", {}) or {}
+    has_premium_fn = callable(getattr(exec_bot, "current_premium_inr", None))
+    has_close_fn = callable(getattr(exec_bot, "close_position", None))
+
     cash = float(getattr(exec_bot, "cash_balance", getattr(exec_bot, "cash", 0.0)) or 0.0)
     realized_pnl = 0.0
 
     for contract, pos in list(positions.items()):
         coin = contract.split("-")[0].upper() if "-" in contract else contract.upper()
-        mark = latest_quotes.get(coin)
-        if isinstance(pos, dict):
-            entry_cost = float(pos.get("total_cost", pos.get("cost", pos.get("entry_price", 0.0))) or 0.0)
-            qty = float(pos.get("quantity", pos.get("lots", 1.0)) or 1.0)
-            exit_val = float(mark * qty) if mark is not None else entry_cost
-            pnl = round(exit_val - entry_cost, 2)
-            cash += max(0.0, exit_val)
-            realized_pnl += pnl
-            record = {
-                "contract": contract,
-                "expiry": parse_contract_expiry(contract),
-                "reason": reason,
-                "pnl": pnl,
-                "closed_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
-            }
-            closed_log.append(record)
-            closed_records.append(record)
+        spot_ltp = _extract_spot_ltp(latest_quotes, coin)
+
+        entry_prem = float(
+            (pos.get("entry_premium_inr") or pos.get("premium") or 0.0)
+            if isinstance(pos, dict)
+            else (getattr(pos, "entry_premium_inr", 0.0) or getattr(pos, "premium", 0.0) or 0.0)
+        )
+        entry_cost = float(
+            (pos.get("total_cost") or pos.get("cost") or entry_prem)
+            if isinstance(pos, dict)
+            else (getattr(pos, "total_cost", 0.0) or getattr(pos, "cost", 0.0) or entry_prem)
+        )
+        qty = float(
+            (pos.get("quantity") or pos.get("lots") or 1.0)
+            if isinstance(pos, dict)
+            else (getattr(pos, "quantity", 1.0) or getattr(pos, "lots", 1.0) or 1.0)
+        )
+
+        # Prefer executor's own option premium pricer; never multiply spot LTP * option qty.
+        if has_premium_fn and spot_ltp is not None:
+            try:
+                mark_prem = float(exec_bot.current_premium_inr(pos, spot_ltp, usd_inr_rate))
+            except Exception:
+                mark_prem = entry_prem
+        else:
+            mark_prem = entry_prem
+
+        if has_close_fn:
+            try:
+                exec_bot.close_position(contract, mark_prem, reason, latest_candles.get(coin, ()))
+                closed_records.append(
+                    {
+                        "contract": contract,
+                        "expiry": parse_contract_expiry(contract),
+                        "reason": reason,
+                        "pnl": round((mark_prem * qty) - entry_cost, 2) if mark_prem else 0.0,
+                        "closed_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
+                    }
+                )
+                continue
+            except Exception as exc:
+                print(f"[EOD close fallback {contract}] {exc}", flush=True)
+
+        exit_val = round(mark_prem * qty, 2) if mark_prem > 0 else entry_cost
+        pnl = round(exit_val - entry_cost, 2)
+        cash += max(0.0, exit_val)
+        realized_pnl += pnl
+        record = {
+            "contract": contract,
+            "expiry": parse_contract_expiry(contract),
+            "reason": reason,
+            "pnl": pnl,
+            "closed_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
+        }
+        closed_log.append(record)
+        closed_records.append(record)
         positions.pop(contract, None)
 
-    if hasattr(exec_bot, "cash_balance"):
-        exec_bot.cash_balance = round(cash, 2)
-    if hasattr(exec_bot, "daily_profit_track"):
-        exec_bot.daily_profit_track = round(float(getattr(exec_bot, "daily_profit_track", 0.0) or 0.0) + realized_pnl, 2)
+    if not has_close_fn:
+        if hasattr(exec_bot, "cash_balance"):
+            exec_bot.cash_balance = round(cash, 2)
+        if hasattr(exec_bot, "daily_profit_track"):
+            exec_bot.daily_profit_track = round(
+                float(getattr(exec_bot, "daily_profit_track", 0.0) or 0.0) + realized_pnl, 2
+            )
     return closed_records
 
 
