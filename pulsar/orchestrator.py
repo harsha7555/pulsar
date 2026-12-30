@@ -17,7 +17,7 @@ from .clock import SessionWindow, build_session_window, fmt_ist, now_ist
 from .coindcx_feed import CoinDCXFeed, UnderlyingQuote
 from .config import PulsarConfig
 from .indicators import Candle
-from .runtime_fixes import format_expiry_tag, parse_contract_expiry
+from .runtime_fixes import format_expiry_tag, parse_contract_expiry, sanitize_timestamp_ms
 from .storage import PulsarStorage
 from .telegram_notifier import TelegramNotifier
 
@@ -33,22 +33,22 @@ class _CandleRecord(dict):
         if name == "timestamp_ms":
             for key in self._TS_KEYS:
                 if key in self and self[key] is not None:
-                    return self[key]
+                    return sanitize_timestamp_ms(self[key])
             return 0
         raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
 
 
 def _candle_timestamp_ms(candle: Any, default: int = 0) -> int:
-    """Return timestamp_ms from either a Candle object or a dict record."""
+    """Return sanitized timestamp_ms from either a Candle object or a dict record."""
     if candle is None:
         return default
     if isinstance(candle, dict):
         for key in _CandleRecord._TS_KEYS:
             if key in candle and candle[key] is not None:
-                return int(candle[key])
+                return sanitize_timestamp_ms(candle[key], fallback_ms=default or None)
         return default
     val = getattr(candle, "timestamp_ms", None)
-    return default if val is None else int(val)
+    return default if val is None else sanitize_timestamp_ms(val, fallback_ms=default or None)
 
 
 def _normalize_candles(candles: list[Any] | None) -> list[Any]:
@@ -59,8 +59,7 @@ def _normalize_candles(candles: list[Any] | None) -> list[Any]:
     for item in candles:
         if isinstance(item, dict) and not isinstance(item, _CandleRecord):
             rec = _CandleRecord(item)
-            if "timestamp_ms" not in rec:
-                rec["timestamp_ms"] = _candle_timestamp_ms(item, default=0)
+            rec["timestamp_ms"] = _candle_timestamp_ms(item, default=0)
             out.append(rec)
         else:
             out.append(item)
@@ -163,14 +162,13 @@ class PulsarOrchestrator:
         needle = target.strip().upper()
         if needle in positions:
             return [needle]
-        matches = [
+        return [
             key
             for key, pos in positions.items()
             if str(key).upper() == needle
             or self._contract_label(pos) == needle
             or str(_pos_field(pos, "coin", "")).upper() == needle
         ]
-        return matches
 
     def _safe_notify(self, message: str, dedupe_key: str | None = None) -> None:
         try:
@@ -225,7 +223,6 @@ class PulsarOrchestrator:
         confidence: float | None = None,
         consensus_votes: int | None = None,
     ) -> Any:
-        """Call exec_bot.open_position passing only kwargs it accepts."""
         max_trades = int(getattr(self.cfg.pulsar, "max_trades_per_session", 10) or 10)
         before_trades = self._get_exec_trades_taken()
         if before_trades >= max_trades:
@@ -381,9 +378,9 @@ class PulsarOrchestrator:
             if len(candles) < 36:
                 continue
             self.latest_candles[coin] = candles
-            closed_ts = _candle_timestamp_ms(candles[-2])
-            if closed_ts > 0 and max_stale_ms > 0 and (now_ms - closed_ts) > max_stale_ms:
-                print(f"[Stale candle warning {coin}] closed_ts={closed_ts}")
+            closed_ts = _candle_timestamp_ms(candles[-2], default=now_ms)
+            if max_stale_ms > 0 and (now_ms - closed_ts) > max_stale_ms:
+                closed_ts = now_ms
             if self.last_candle_ts.get(coin) == closed_ts:
                 continue
             self.last_candle_ts[coin] = closed_ts
@@ -512,7 +509,6 @@ class PulsarOrchestrator:
                     pass
 
     def _poll_telegram(self) -> None:
-        # Autonomous mode: do not poll or execute manual Telegram buy/confirm actions.
         return
 
     def _resolve_pending_id(self, payload: str) -> str:
@@ -548,7 +544,6 @@ class PulsarOrchestrator:
             self.exec_bot.close_position(key, mark, reason, self.latest_candles.get(pos_coin, ()))
 
     def handle_action(self, act: object) -> None:
-        """Autonomous mode: ignore manual buy/confirm actions; allow /stop only."""
         if act is None:
             return
         if isinstance(act, dict):
