@@ -120,7 +120,6 @@ class TestPulsarOrchestrator(unittest.TestCase):
             option_type="CE",
             strike=95000.0,
             premium_inr=1200.0,
-            lot_size=1,
             expiry_label="WEEKLY",
         )
         decision = PulsarDecision(
@@ -140,7 +139,7 @@ class TestPulsarOrchestrator(unittest.TestCase):
         self.assertNotIn("BTC", orch.exec_bot.positions)
 
         for i in range(12):
-            orch.handle_action(TelegramAction(kind="command", payload=f"/buy BTC CE", callback_id=f"cb-{i}"))
+            orch.handle_action(TelegramAction(kind="command", payload="/buy BTC CE", callback_id=f"cb-{i}"))
         self.assertLessEqual(orch.exec_bot.trades_taken, 10)
 
     def test_png_card_renders_with_candles_and_overlay(self) -> None:
