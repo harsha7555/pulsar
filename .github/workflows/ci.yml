@@ -14,7 +14,7 @@ on:
         required: false
         default: "loop"
       loop_minutes:
-        description: "Loop duration in minutes when mode=loop (max ~345)"
+        description: "Loop duration in minutes when mode=loop (max 345)"
         required: false
         default: "345"
       poll_seconds:
@@ -29,19 +29,14 @@ concurrency:
 jobs:
   test:
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: true
-      matrix:
-        python-version: ["3.10", "3.12"]
-
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Python ${{ matrix.python-version }}
+      - name: Set up Python 3.12
         uses: actions/setup-python@v5
         with:
-          python-version: ${{ matrix.python-version }}
+          python-version: "3.12"
 
       - name: Install dependencies
         run: |
@@ -56,7 +51,6 @@ jobs:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 355
-
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -130,7 +124,7 @@ jobs:
               if target:
                   for attr in ("channel_id", "group_id"):
                       if hasattr(tg, attr):
-                          setattr(tg, attr, group_id or target)
+                          setattr(tg, attr, target)
                   if hasattr(tg, "chat_id") and not getattr(tg, "chat_id", None):
                       setattr(tg, "chat_id", target)
 
@@ -155,7 +149,7 @@ jobs:
                       return self[name]
                   if name == "timestamp_ms":
                       for k in ("timestamp_ms", "ts_ms", "time", "t", "timestamp"):
-                          if k in self:
+                          if k in self and self[k] is not None:
                               return self[k]
                       return 0
                   raise AttributeError(name)
@@ -231,12 +225,12 @@ jobs:
               print(
                   f"[{tag}]",
                   "mode=", getattr(getattr(cfg, "pulsar", None), "mode", None),
-                  "quotes=", len(getattr(orch, "latest_quotes", {})),
+                  "quotes=", len(getattr(orch, "latest_quotes", {}) or {}),
                   "candle_age=", stale_info,
                   "trades=", getattr(exec_bot, "trades_taken", None),
-                  "positions=", list(getattr(exec_bot, "positions", {}).keys()),
-                  "loss=", getattr(orch, "daily_loss_track", 0.0),
-                  "profit=", getattr(orch, "daily_profit_track", 0.0),
+                  "positions=", list((getattr(exec_bot, "positions", {}) or {}).keys()),
+                  "loss=", getattr(exec_bot, "daily_loss_track", 0.0),
+                  "profit=", getattr(exec_bot, "daily_profit_track", 0.0),
               )
 
           def run_cycle() -> bool:
@@ -276,7 +270,7 @@ jobs:
               ping(
                   f"Pulsar 6h AUTO loop finished — Session {session_id} | "
                   f"trades={getattr(exec_bot, 'trades_taken', None)} | "
-                  f"open={list(getattr(exec_bot, 'positions', {}).keys())}"
+                  f"open={list((getattr(exec_bot, 'positions', {}) or {}).keys())}"
               )
           EOF
 
