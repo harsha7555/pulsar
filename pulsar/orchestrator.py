@@ -17,8 +17,9 @@ from .clock import SessionWindow, build_session_window, fmt_ist, now_ist
 from .coindcx_feed import CoinDCXFeed, UnderlyingQuote
 from .config import PulsarConfig
 from .indicators import Candle
+from .runtime_fixes import format_expiry_tag, parse_contract_expiry
 from .storage import PulsarStorage
-from .telegram_notifier import TelegramAction, TelegramNotifier
+from .telegram_notifier import TelegramNotifier
 
 
 class _CandleRecord(dict):
@@ -64,6 +65,12 @@ def _normalize_candles(candles: list[Any] | None) -> list[Any]:
         else:
             out.append(item)
     return out
+
+
+def _pos_field(pos: Any, name: str, default: Any = None) -> Any:
+    if isinstance(pos, dict):
+        return pos.get(name, default)
+    return getattr(pos, name, default)
 
 
 @dataclass
@@ -136,6 +143,35 @@ class PulsarOrchestrator:
         self.trades_today: list[dict] = []
         self._notified_entry_keys: set[str] = set()
 
+    def _contract_label(self, pos_or_contract: Any) -> str:
+        if isinstance(pos_or_contract, str):
+            return pos_or_contract.upper()
+        contract = (
+            _pos_field(pos_or_contract, "contract")
+            or _pos_field(pos_or_contract, "symbol")
+            or _pos_field(pos_or_contract, "coin")
+            or ""
+        )
+        return str(contract).upper()
+
+    def _resolve_position_keys(self, target: str | None = None) -> list[str]:
+        positions = getattr(self.exec_bot, "positions", None)
+        if not isinstance(positions, dict) or not positions:
+            return []
+        if not target:
+            return list(positions.keys())
+        needle = target.strip().upper()
+        if needle in positions:
+            return [needle]
+        matches = [
+            key
+            for key, pos in positions.items()
+            if str(key).upper() == needle
+            or self._contract_label(pos) == needle
+            or str(_pos_field(pos, "coin", "")).upper() == needle
+        ]
+        return matches
+
     def _safe_notify(self, message: str, dedupe_key: str | None = None) -> None:
         try:
             if hasattr(self.notifier, "send_text"):
@@ -147,14 +183,20 @@ class PulsarOrchestrator:
             print(f"[Telegram notify error] {exc}")
 
     def _notify_entry_once(self, pos: Any, candles: list[Any]) -> None:
-        coin = str(getattr(pos, "coin", "") or "").upper()
-        strike = getattr(pos, "strike", "")
-        opt = getattr(pos, "option_type", "")
-        entry_key = f"{self.session_id}:{coin}:{opt}:{strike}:{self._get_exec_trades_taken()}"
+        coin = str(_pos_field(pos, "coin", "") or "").upper()
+        strike = _pos_field(pos, "strike", "")
+        opt = _pos_field(pos, "option_type", "")
+        contract = self._contract_label(pos)
+        entry_key = f"{self.session_id}:{contract or coin}:{opt}:{strike}:{self._get_exec_trades_taken()}"
         if entry_key in self._notified_entry_keys:
             return
         self._notified_entry_keys.add(entry_key)
         self.exec_bot.notify_trade_entry(pos, candles)
+        if contract and "-" in contract:
+            self._safe_notify(
+                f"EXPIRY INFO: {format_expiry_tag(contract)}",
+                dedupe_key=f"expiry:{entry_key}",
+            )
 
     def _get_exec_trades_taken(self) -> int:
         val = getattr(self.exec_bot, "trades_taken", 0)
@@ -351,12 +393,16 @@ class PulsarOrchestrator:
             if not self._check_daily_limits():
                 return
             votes = self.alphas.evaluate_all(report.coin, report.candles)
+            open_contracts = {
+                self._contract_label(pos) or str(key).upper()
+                for key, pos in (getattr(self.exec_bot, "positions", {}) or {}).items()
+            }
             decision = self.pulsar.decide(
                 report=report,
                 votes=votes,
                 usd_inr_rate=self.usd_inr_rate,
                 trades_taken=self._get_exec_trades_taken(),
-                open_coins=set(self.exec_bot.positions.keys()),
+                open_coins=open_contracts,
             )
             if decision.action == "REJECT" or not decision.contract:
                 continue
@@ -371,10 +417,14 @@ class PulsarOrchestrator:
                     confidence=getattr(decision, "avg_confidence", None),
                     consensus_votes=len(votes),
                 )
+                contract_str = self._contract_label(pos) or self._contract_label(decision.contract)
+                expiry_info = parse_contract_expiry(contract_str)
                 self.daily_trades_taken = self._get_exec_trades_taken()
                 self.trades_today.append(
                     {
                         "coin": decision.coin,
+                        "contract": contract_str,
+                        "expiry": expiry_info,
                         "action": decision.action,
                         "allocation": allocation,
                         "premium": decision.contract.premium_inr,
@@ -439,19 +489,24 @@ class PulsarOrchestrator:
             except ValueError as exc:
                 print(f"[Emergency trade skipped] {exc}")
         elif category == "negative" and getattr(news_cfg, "negative_square_off_25sl", False):
-            for coin_pos in list(self.exec_bot.positions.keys()):
+            for pos_key in list(self.exec_bot.positions.keys()):
+                pos = self.exec_bot.positions.get(pos_key)
+                pos_coin = str(_pos_field(pos, "coin", pos_key)).upper()
+                if coin and pos_coin != coin and str(pos_key).upper() != coin:
+                    continue
                 try:
-                    q = self.latest_quotes.get(coin_pos)
+                    q = self.latest_quotes.get(pos_coin) or self.latest_quotes.get(str(pos_key).upper())
                     close_price = q.ltp if q else 0.0
-                    sl_price = self.exec_bot.positions[coin_pos].entry_premium_inr * 0.75
+                    entry_prem = float(_pos_field(pos, "entry_premium_inr", 0.0) or 0.0)
+                    sl_price = entry_prem * 0.75
                     self.exec_bot.close_position(
-                        coin_pos,
+                        pos_key,
                         min(sl_price, close_price) if close_price > 0 else sl_price,
                         f"EMERGENCY: Negative news - {news_result.get('reason', '')}",
                     )
                     self._safe_notify(
-                        f"EMERGENCY SQUARE-OFF: {coin_pos} closed with 25% stop-loss on negative news",
-                        dedupe_key=f"emerg_sq:{self.session_id}:{coin_pos}",
+                        f"EMERGENCY SQUARE-OFF: {format_expiry_tag(str(pos_key))} closed with 25% stop-loss on negative news",
+                        dedupe_key=f"emerg_sq:{self.session_id}:{pos_key}",
                     )
                 except ValueError:
                     pass
@@ -474,21 +529,23 @@ class PulsarOrchestrator:
         reason: str = "Auto exit",
         custom_exit_inr: float | None = None,
     ) -> None:
-        targets = [coin.upper()] if coin else list(self.exec_bot.positions.keys())
-        for c in targets:
-            pos = self.exec_bot.positions.get(c)
+        targets = self._resolve_position_keys(coin)
+        for key in targets:
+            pos = self.exec_bot.positions.get(key)
             if not pos:
                 continue
+            pos_coin = str(_pos_field(pos, "coin", key)).upper()
             if custom_exit_inr is not None and custom_exit_inr > 0:
                 mark = custom_exit_inr
             else:
-                q = self.latest_quotes.get(c)
+                q = self.latest_quotes.get(pos_coin) or self.latest_quotes.get(str(key).upper())
+                entry_prem = float(_pos_field(pos, "entry_premium_inr", 0.0) or 0.0)
                 mark = (
                     self.exec_bot.current_premium_inr(pos, q.ltp, self.usd_inr_rate)
                     if q
-                    else pos.entry_premium_inr
+                    else entry_prem
                 )
-            self.exec_bot.close_position(c, mark, reason, self.latest_candles.get(c, ()))
+            self.exec_bot.close_position(key, mark, reason, self.latest_candles.get(pos_coin, ()))
 
     def handle_action(self, act: object) -> None:
         """Autonomous mode: ignore manual buy/confirm actions; allow /stop only."""
