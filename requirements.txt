@@ -1,3 +1,3 @@
-# Pulsar Bot runs on Python 3.10+ stdlib; Pillow is recommended for crisp TradingView-style PNG cards
+# Pulsar Bot runs on Python 3.10+ stdlib. Pillow is recommended for crisp Tradingview-style PNG cards.
 pillow>=10.0.0
 requests>=2.31.0
