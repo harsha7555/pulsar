@@ -1,31 +1,23 @@
 name: Pulsar CI & Trade
 
 on:
-  push:
-    branches: [main]
-  pull_request:
-    branches: [main]
   workflow_dispatch:
     inputs:
       run_hours:
-        description: "How many hours to run the bot (e.g. 1, 2, 3, 4; max 5.75)"
+        description: "Session duration in hours (min 1, max 6; capped at 5.75h for EOD exit)"
         required: true
         default: "2"
-      mode:
-        description: "Run mode: loop or once"
+      timeframe:
+        description: "Candle timeframe: 1m, 5m, or 15m"
         required: false
-        default: "loop"
-      loop_minutes:
-        description: "Optional minute override (0-345); leave blank to use run_hours"
-        required: false
-        default: ""
+        default: "1m"
       poll_seconds:
         description: "Seconds between loop cycles"
         required: false
         default: "60"
 
 concurrency:
-  group: pulsar-trade-${{ github.ref }}
+  group: pulsar-trade-manual
   cancel-in-progress: false
 
 jobs:
@@ -81,76 +73,10 @@ jobs:
           fi
           python -c "import PIL" 2>/dev/null || pip install --retries 2 --timeout 30 pillow
 
-      - name: Restore Pulsar state (latest cache)
-        uses: actions/cache/restore@v5
-        with:
-          path: data
-          key: pulsar-state-v2-${{ github.ref_name }}-${{ github.run_id }}
-          restore-keys: |
-            pulsar-state-v2-${{ github.ref_name }}-
+      - name: Clear any stale local state before fresh session
+        run: rm -rf data pulsar/data
 
-      - name: Scrub stale 1766788200000 timestamps from restored state
-        run: |
-          python -u - <<'EOF'
-          import json
-          import os
-          import time
-
-          now_ms = int(time.time() * 1000)
-          stale_tokens = ("1766788200000", "1766788200")
-
-          def scrub(obj):
-              if isinstance(obj, dict):
-                  changed = False
-                  for k, v in list(obj.items()):
-                      if isinstance(v, (int, float)) and int(v) in (1766788200000, 1766788200):
-                          obj[k] = now_ms if int(v) == 1766788200000 else now_ms // 1000
-                          changed = True
-                      elif isinstance(v, str) and v.strip() in stale_tokens:
-                          obj[k] = str(now_ms if len(v.strip()) >= 13 else now_ms // 1000)
-                          changed = True
-                      else:
-                          if scrub(v):
-                              changed = True
-                  return changed
-              if isinstance(obj, list):
-                  changed = False
-                  for i, v in enumerate(obj):
-                      if isinstance(v, (int, float)) and int(v) in (1766788200000, 1766788200):
-                          obj[i] = now_ms if int(v) == 1766788200000 else now_ms // 1000
-                          changed = True
-                      elif isinstance(v, str) and v.strip() in stale_tokens:
-                          obj[i] = str(now_ms if len(v.strip()) >= 13 else now_ms // 1000)
-                          changed = True
-                      else:
-                          if scrub(v):
-                              changed = True
-                  return changed
-              return False
-
-          for root_dir in ("data", "pulsar/data"):
-              if not os.path.isdir(root_dir):
-                  continue
-              for base, _, files in os.walk(root_dir):
-                  for name in files:
-                      if not name.endswith(".json"):
-                          continue
-                      path = os.path.join(base, name)
-                      try:
-                          with open(path, "r", encoding="utf-8") as fh:
-                              raw = fh.read()
-                          if not any(tok in raw for tok in stale_tokens):
-                              continue
-                          data = json.loads(raw)
-                          if scrub(data):
-                              with open(path, "w", encoding="utf-8") as fh:
-                                  json.dump(data, fh, indent=2)
-                              print(f"[CACHE-SCRUB] Updated stale ts in {path}", flush=True)
-                      except Exception as exc:
-                          print(f"[CACHE-SCRUB] Skipped {path}: {exc}", flush=True)
-          EOF
-
-      - name: Run Pulsar paper trading bot (AUTO loop)
+      - name: Run Pulsar paper trading bot (window-bound 1h-6h)
         env:
           PYTHONUNBUFFERED: "1"
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
@@ -159,8 +85,7 @@ jobs:
           COINDCX_API_KEY: ${{ secrets.COINDCX_API_KEY }}
           COINDCX_API_SECRET: ${{ secrets.COINDCX_API_SECRET }}
           RUN_HOURS: ${{ github.event.inputs.run_hours || '2' }}
-          RUN_MODE: ${{ github.event.inputs.mode || 'loop' }}
-          LOOP_MINUTES: ${{ github.event.inputs.loop_minutes || '' }}
+          TIMEFRAME: ${{ github.event.inputs.timeframe || '1m' }}
           POLL_SECONDS: ${{ github.event.inputs.poll_seconds || '60' }}
         run: |
           python -u - <<'EOF'
@@ -206,6 +131,10 @@ jobs:
               setattr(cfg.pulsar, "require_confirmation", False)
               setattr(cfg.pulsar, "manual_confirm", False)
 
+          timeframe = (os.environ.get("TIMEFRAME", "1m") or "1m").strip()
+          if getattr(cfg, "universe", None) is not None and hasattr(cfg.universe, "timeframe"):
+              setattr(cfg.universe, "timeframe", timeframe)
+
           tg = getattr(cfg, "telegram", None)
           if tg is not None:
               if token:
@@ -236,6 +165,31 @@ jobs:
           ]
           orch = PulsarOrchestrator() if not params else PulsarOrchestrator(cfg)
 
+          exec_bot = getattr(orch, "exec_bot", None)
+          if exec_bot is not None:
+              if hasattr(exec_bot, "positions") and isinstance(exec_bot.positions, dict):
+                  exec_bot.positions.clear()
+              if hasattr(exec_bot, "closed_trades") and isinstance(exec_bot.closed_trades, list):
+                  exec_bot.closed_trades.clear()
+              if hasattr(exec_bot, "trades_taken"):
+                  exec_bot.trades_taken = 0
+              init_cap = float(getattr(getattr(cfg, "pulsar", None), "initial_capital_inr", 100000.0) or 100000.0)
+              for attr in ("cash_balance", "cash_inr", "available_cash_inr"):
+                  if hasattr(exec_bot, attr):
+                      setattr(exec_bot, attr, init_cap)
+
+          requested_hours = max(1.0, min(6.0, float(os.environ.get("RUN_HOURS", "2") or "2")))
+          effective_hours = min(requested_hours, 5.75)
+          loop_seconds = effective_hours * 3600.0
+          poll_seconds = max(5, int(os.environ.get("POLL_SECONDS", "60") or "60"))
+          session_id = getattr(orch, "session_id", f"PULSAR-{int(time.time())}")
+          deadline = time.monotonic() + loop_seconds
+          session_notes = [
+              f"Window: requested {requested_hours}h, running {effective_hours}h on {timeframe}."
+          ]
+          if effective_hours < requested_hours:
+              session_notes.append("Trimmed from 6.0h to 5.75h for safe EOD square-off before 6h runner limit.")
+
           def _refresh_all_symbols() -> dict:
               ts_map = getattr(orch, "last_candle_ts", None)
               if not isinstance(ts_map, dict):
@@ -248,7 +202,7 @@ jobs:
 
               fetched = {}
               for coin in SYMBOLS:
-                  bars = fetch_live_candles_with_retry(coin, interval="1m", limit=50, retries=2)
+                  bars = fetch_live_candles_with_retry(coin, interval=timeframe, limit=50, retries=2)
                   if bars:
                       ts_val = int(bars[-1]["timestamp_ms"])
                       if ts_val == 1766788200000:
@@ -260,14 +214,11 @@ jobs:
 
           def _run_cycle() -> bool:
               fetched = _refresh_all_symbols()
-              exec_bot = getattr(orch, "exec_bot", None)
               if exec_bot is not None:
                   normalize_positions_by_contract(exec_bot)
-
-              if len(fetched) == 0:
-                  print("[LIVE-FEED] All symbols empty on cycle; skipping entry, keeping SL/TP watch", flush=True)
+              if not fetched:
+                  print("[LIVE-FEED] Empty cycle; keeping SL/TP watch", flush=True)
                   return True
-
               for name in ("step_once", "run_once", "tick", "cycle"):
                   fn = getattr(orch, name, None)
                   if callable(fn):
@@ -276,44 +227,24 @@ jobs:
               orch.run()
               return False
 
-          mode = os.environ.get("RUN_MODE", "loop").strip()
-          raw_minutes = os.environ.get("LOOP_MINUTES", "").strip()
-          if raw_minutes:
-              loop_minutes = max(0.0, min(345.0, float(raw_minutes)))
-              run_hours = round(loop_minutes / 60.0, 2)
-          else:
-              run_hours = max(0.0, min(5.75, float(os.environ.get("RUN_HOURS", "2") or "2")))
-              loop_minutes = run_hours * 60.0
-
-          poll_seconds = max(5, int(os.environ.get("POLL_SECONDS", "60") or "60"))
-          session_id = getattr(orch, "session_id", f"PULSAR-{int(time.time())}")
-          session_notes = [f"Configured duration: {run_hours}h ({loop_minutes:.0f}m)."]
-
           send_telegram_text(
               token,
               target,
-              f"Pulsar AUTO {mode} started for {run_hours}h ({loop_minutes:.0f}m, poll {poll_seconds}s) — Session {session_id}",
+              f"Pulsar FRESH {effective_hours}h (req {requested_hours}h, {timeframe}) started — {session_id}",
           )
 
-          if mode != "loop" or loop_minutes == 0:
-              _run_cycle()
-          else:
-              deadline = time.monotonic() + (loop_minutes * 60.0)
-              cycle = 0
-              while time.monotonic() < deadline and not getattr(orch, "stop_requested", False):
-                  cycle += 1
-                  has_step = _run_cycle()
-                  if not has_step:
-                      break
-                  rem = deadline - time.monotonic()
-                  if rem <= 0:
-                      break
-                  time.sleep(min(poll_seconds, rem))
+          while time.monotonic() < deadline and not getattr(orch, "stop_requested", False):
+              if not _run_cycle():
+                  break
+              rem = deadline - time.monotonic()
+              if rem <= 0:
+                  break
+              time.sleep(min(poll_seconds, rem))
 
           latest_quotes = getattr(orch, "latest_quotes", {}) or {}
-          closed_at_eod = auto_close_open_positions(orch, latest_quotes, reason="SESSION_CUTOFF")
+          closed_at_eod = auto_close_open_positions(orch, latest_quotes, reason="SESSION_WINDOW_END")
           if closed_at_eod:
-              session_notes.append(f"Auto-squared off {len(closed_at_eod)} open leg(s) at session cutoff.")
+              session_notes.append(f"Closed {len(closed_at_eod)} open leg(s) at {effective_hours}h window close.")
 
           summary = summarize_session(orch, session_id=session_id, extra_notes=session_notes)
           os.makedirs("data/reports", exist_ok=True)
@@ -321,7 +252,7 @@ jobs:
           render_eod_png(summary, eod_png_path)
 
           caption = (
-              f"EOD Report — {session_id} | Ran: {run_hours}h | Trades: {summary['trades_taken']} | "
+              f"Window Exit — {session_id} | {effective_hours}h ({timeframe}) | Trades: {summary['trades_taken']} | "
               f"Cash Left: INR {summary['cash_left']:,.2f} | Net PnL: INR {summary['net_pnl']:+,.2f}"
           )
           sent_photo = send_telegram_photo(token, target, eod_png_path, caption=caption)
@@ -334,18 +265,11 @@ jobs:
               )
           EOF
 
-      - name: Save Pulsar state (cache)
-        if: always()
-        uses: actions/cache/save@v5
-        with:
-          path: data
-          key: pulsar-state-v2-${{ github.ref_name }}-${{ github.run_id }}
-
-      - name: Upload Pulsar state artifact (backup)
+      - name: Upload session EOD report artifact only
         if: always()
         uses: actions/upload-artifact@v6
         with:
-          name: pulsar-state-${{ github.run_id }}
-          path: data
+          name: pulsar-eod-${{ github.run_id }}
+          path: data/reports
           if-no-files-found: ignore
-          retention-days: 7
+          retention-days: 3
