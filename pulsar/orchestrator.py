@@ -17,7 +17,12 @@ from .clock import SessionWindow, build_session_window, fmt_ist, now_ist
 from .coindcx_feed import CoinDCXFeed, UnderlyingQuote
 from .config import PulsarConfig
 from .indicators import Candle
-from .runtime_fixes import format_expiry_tag, parse_contract_expiry, sanitize_timestamp_ms
+from .runtime_fixes import (
+    extract_contract_symbol,
+    format_expiry_tag,
+    parse_contract_expiry,
+    sanitize_timestamp_ms,
+)
 from .storage import PulsarStorage
 from .telegram_notifier import TelegramNotifier
 
@@ -143,15 +148,11 @@ class PulsarOrchestrator:
         self._notified_entry_keys: set[str] = set()
 
     def _contract_label(self, pos_or_contract: Any) -> str:
-        if isinstance(pos_or_contract, str):
-            return pos_or_contract.upper()
-        contract = (
-            _pos_field(pos_or_contract, "contract")
-            or _pos_field(pos_or_contract, "symbol")
-            or _pos_field(pos_or_contract, "coin")
-            or ""
-        )
-        return str(contract).upper()
+        symbol = extract_contract_symbol(pos_or_contract)
+        if symbol:
+            return symbol
+        coin = _pos_field(pos_or_contract, "coin", "")
+        return str(coin or "").upper()
 
     def _resolve_position_keys(self, target: str | None = None) -> list[str]:
         positions = getattr(self.exec_bot, "positions", None)
@@ -159,7 +160,7 @@ class PulsarOrchestrator:
             return []
         if not target:
             return list(positions.keys())
-        needle = target.strip().upper()
+        needle = extract_contract_symbol(target) or target.strip().upper()
         if needle in positions:
             return [needle]
         return [
@@ -169,6 +170,17 @@ class PulsarOrchestrator:
             or self._contract_label(pos) == needle
             or str(_pos_field(pos, "coin", "")).upper() == needle
         ]
+
+    def _open_contract_set(self) -> set[str]:
+        positions = getattr(self.exec_bot, "positions", None) or {}
+        if not isinstance(positions, dict):
+            return set()
+        out: set[str] = set()
+        for key, pos in positions.items():
+            sym = self._contract_label(pos) or extract_contract_symbol(key) or str(key).upper()
+            if sym:
+                out.add(sym)
+        return out
 
     def _safe_notify(self, message: str, dedupe_key: str | None = None) -> None:
         try:
@@ -390,10 +402,7 @@ class PulsarOrchestrator:
             if not self._check_daily_limits():
                 return
             votes = self.alphas.evaluate_all(report.coin, report.candles)
-            open_contracts = {
-                self._contract_label(pos) or str(key).upper()
-                for key, pos in (getattr(self.exec_bot, "positions", {}) or {}).items()
-            }
+            open_contracts = self._open_contract_set()
             decision = self.pulsar.decide(
                 report=report,
                 votes=votes,
@@ -403,6 +412,12 @@ class PulsarOrchestrator:
             )
             if decision.action == "REJECT" or not decision.contract:
                 continue
+
+            contract_str = self._contract_label(decision.contract)
+            if contract_str and contract_str in open_contracts:
+                print(f"[Exec skipped] Duplicate open contract: {contract_str}")
+                continue
+
             allocation = self._determine_allocation()
             try:
                 pos = self._safe_open_position(
@@ -414,13 +429,13 @@ class PulsarOrchestrator:
                     confidence=getattr(decision, "avg_confidence", None),
                     consensus_votes=len(votes),
                 )
-                contract_str = self._contract_label(pos) or self._contract_label(decision.contract)
-                expiry_info = parse_contract_expiry(contract_str)
+                opened_symbol = self._contract_label(pos) or contract_str
+                expiry_info = parse_contract_expiry(opened_symbol)
                 self.daily_trades_taken = self._get_exec_trades_taken()
                 self.trades_today.append(
                     {
                         "coin": decision.coin,
-                        "contract": contract_str,
+                        "contract": opened_symbol,
                         "expiry": expiry_info,
                         "action": decision.action,
                         "allocation": allocation,
@@ -474,6 +489,10 @@ class PulsarOrchestrator:
                 atr_pct=2.0,
                 usd_inr_rate=self.usd_inr_rate,
             )
+            contract_str = self._contract_label(contract)
+            if contract_str and contract_str in self._open_contract_set():
+                print(f"[Emergency trade skipped] Duplicate open contract: {contract_str}")
+                return
             try:
                 pos = self._safe_open_position(
                     contract,
@@ -502,7 +521,7 @@ class PulsarOrchestrator:
                         f"EMERGENCY: Negative news - {news_result.get('reason', '')}",
                     )
                     self._safe_notify(
-                        f"EMERGENCY SQUARE-OFF: {format_expiry_tag(str(pos_key))} closed with 25% stop-loss on negative news",
+                        f"EMERGENCY SQUARE-OFF: {format_expiry_tag(pos_key)} closed with 25% stop-loss on negative news",
                         dedupe_key=f"emerg_sq:{self.session_id}:{pos_key}",
                     )
                 except ValueError:
