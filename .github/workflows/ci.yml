@@ -123,6 +123,7 @@ jobs:
               "ETH": "B-ETH_USDT",
               "SOL": "B-SOL_USDT",
           }
+          _FEED_LOGGED = set()
 
           def is_candle_stale(timestamp_ms, max_age_minutes=15.0):
               if not timestamp_ms:
@@ -139,13 +140,22 @@ jobs:
               }
               try:
                   resp = requests.get(CANDLES_URL, params=params, timeout=timeout)
+                  status = resp.status_code
                   resp.raise_for_status()
                   payload = resp.json()
-              except Exception:
+              except Exception as exc:
+                  key = f"err:{symbol}"
+                  if key not in _FEED_LOGGED:
+                      _FEED_LOGGED.add(key)
+                      print(f"[LIVE-FEED] {symbol} ({pair}) fetch failed: {exc}", flush=True)
                   return []
 
               rows = payload if isinstance(payload, list) else payload.get("data", [])
-              if not isinstance(rows, list):
+              if not isinstance(rows, list) or not rows:
+                  key = f"empty:{symbol}:{status}"
+                  if key not in _FEED_LOGGED:
+                      _FEED_LOGGED.add(key)
+                      print(f"[LIVE-FEED] {symbol} ({pair}) HTTP {status} empty payload", flush=True)
                   return []
 
               normalized = []
@@ -167,6 +177,14 @@ jobs:
                   )
 
               normalized.sort(key=lambda item: item["timestamp_ms"])
+              key = f"ok:{symbol}:{normalized[-1]['timestamp_ms']}"
+              if key not in _FEED_LOGGED:
+                  _FEED_LOGGED.add(key)
+                  print(
+                      f"[LIVE-FEED] {symbol} ({pair}) HTTP {status} rows={len(normalized)} "
+                      f"latest_ts={normalized[-1]['timestamp_ms']} close={normalized[-1]['close']}",
+                      flush=True,
+                  )
               return normalized
 
           token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
@@ -252,6 +270,10 @@ jobs:
                   candle_ts = {}
                   setattr(orch, "last_candle_ts", candle_ts)
 
+              candles_map = getattr(orch, "candles_by_symbol", None)
+              if not isinstance(candles_map, dict):
+                  candles_map = {}
+
               for coin in coins:
                   existing_ts = candle_ts.get(coin)
                   if existing_ts and not is_candle_stale(existing_ts):
@@ -265,6 +287,10 @@ jobs:
                       latest_close = norm[-1].get("close")
                       if latest_close is not None:
                           quotes[coin] = float(latest_close)
+                      candles_map[coin] = norm
+
+              if candles_map and hasattr(orch, "candles_by_symbol"):
+                  setattr(orch, "candles_by_symbol", candles_map)
 
           mode = os.environ.get("RUN_MODE", "loop").strip()
           loop_minutes = max(0, min(345, int(os.environ.get("LOOP_MINUTES", "120") or "120")))
