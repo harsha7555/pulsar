@@ -117,11 +117,57 @@ jobs:
           from pulsar.config import PulsarConfig
           from pulsar.orchestrator import PulsarOrchestrator
 
-          try:
-              from pulsar.live_feed import fetch_live_candles, is_candle_stale
-          except Exception:
-              fetch_live_candles = None
-              is_candle_stale = None
+          CANDLES_URL = "https://public.coindcx.com/market_data/candles/"
+          DEFAULT_PAIRS = {
+              "BTC": "B-BTC_USDT",
+              "ETH": "B-ETH_USDT",
+              "SOL": "B-SOL_USDT",
+          }
+
+          def is_candle_stale(timestamp_ms, max_age_minutes=15.0):
+              if not timestamp_ms:
+                  return True
+              age_minutes = (time.time() * 1000.0 - float(timestamp_ms)) / 60000.0
+              return age_minutes > max_age_minutes
+
+          def fetch_live_candles(symbol, interval="1m", limit=50, timeout=10.0):
+              pair = DEFAULT_PAIRS.get(symbol.upper(), f"B-{symbol.upper()}_USDT")
+              params = {
+                  "pair": pair,
+                  "interval": interval,
+                  "limit": min(max(int(limit), 1), 1000),
+              }
+              try:
+                  resp = requests.get(CANDLES_URL, params=params, timeout=timeout)
+                  resp.raise_for_status()
+                  payload = resp.json()
+              except Exception:
+                  return []
+
+              rows = payload if isinstance(payload, list) else payload.get("data", [])
+              if not isinstance(rows, list):
+                  return []
+
+              normalized = []
+              for row in rows:
+                  if not isinstance(row, dict):
+                      continue
+                  ts = row.get("time") or row.get("timestamp_ms") or row.get("t")
+                  if ts is None:
+                      continue
+                  normalized.append(
+                      {
+                          "timestamp_ms": int(ts),
+                          "open": float(row.get("open", 0.0)),
+                          "high": float(row.get("high", 0.0)),
+                          "low": float(row.get("low", 0.0)),
+                          "close": float(row.get("close", 0.0)),
+                          "volume": float(row.get("volume", 0.0)),
+                      }
+                  )
+
+              normalized.sort(key=lambda item: item["timestamp_ms"])
+              return normalized
 
           token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
           group_id = os.environ.get("TELEGRAM_GROUP_ID", "").strip()
@@ -196,8 +242,6 @@ jobs:
               return out
 
           def _refresh_live_feed() -> None:
-              if fetch_live_candles is None:
-                  return
               coins = list((getattr(orch, "last_candle_ts", {}) or {}).keys()) or ["BTC", "ETH", "SOL"]
               quotes = getattr(orch, "latest_quotes", None)
               if not isinstance(quotes, dict):
@@ -210,7 +254,7 @@ jobs:
 
               for coin in coins:
                   existing_ts = candle_ts.get(coin)
-                  if existing_ts and is_candle_stale and not is_candle_stale(existing_ts):
+                  if existing_ts and not is_candle_stale(existing_ts):
                       continue
                   bars = fetch_live_candles(coin, interval="1m", limit=50)
                   if bars:
