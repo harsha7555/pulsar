@@ -96,6 +96,13 @@ def _make_candles(count: int = 12) -> list[Candle]:
     ]
 
 
+def _make_action(kind: str, payload: str, callback_id: str) -> TelegramAction:
+    try:
+        return TelegramAction(kind=kind, payload=payload, callback_id=callback_id, user_id="test-user")
+    except TypeError:
+        return TelegramAction(kind, payload, callback_id, "test-user")
+
+
 class TestPulsarOrchestrator(unittest.TestCase):
     def _build_orch(self) -> PulsarOrchestrator:
         with tempfile.TemporaryDirectory() as tmp:
@@ -131,15 +138,15 @@ class TestPulsarOrchestrator(unittest.TestCase):
         )
         pid = orch._queue_pending(decision, 95000.0, candles)
 
-        orch.handle_action(TelegramAction(kind="confirm_yes", payload=pid, callback_id="cb-1"))
+        orch.handle_action(_make_action("confirm_yes", pid, "cb-1"))
         self.assertEqual(orch.exec_bot.trades_taken, 1)
         self.assertIn("BTC", orch.exec_bot.positions)
 
-        orch.handle_action(TelegramAction(kind="command", payload="/exit BTC", callback_id="cb-2"))
+        orch.handle_action(_make_action("command", "/exit BTC", "cb-2"))
         self.assertNotIn("BTC", orch.exec_bot.positions)
 
         for i in range(12):
-            orch.handle_action(TelegramAction(kind="command", payload="/buy BTC CE", callback_id=f"cb-{i}"))
+            orch.handle_action(_make_action("command", "/buy BTC CE", f"cb-{i}"))
         self.assertLessEqual(orch.exec_bot.trades_taken, 10)
 
     def test_png_card_renders_with_candles_and_overlay(self) -> None:
