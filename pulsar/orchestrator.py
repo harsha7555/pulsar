@@ -99,6 +99,12 @@ class PulsarOrchestrator:
             setattr(self.cfg.pulsar, "mode", "auto")
             setattr(self.cfg.pulsar, "require_confirmation", False)
             setattr(self.cfg.pulsar, "manual_confirm", False)
+            setattr(self.cfg.pulsar, "allow_manual_trades", False)
+
+        if hasattr(self.notifier, "auto_mode"):
+            self.notifier.auto_mode = True
+        if hasattr(self.notifier, "disable_manual_buttons"):
+            self.notifier.disable_manual_buttons = True
 
         self.session_id = f"PULSAR-{now_ist().strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:4]}"
         self.window: SessionWindow = build_session_window(cfg.session.start_time_ist, cfg.session.end_time_ist)
@@ -128,13 +134,27 @@ class PulsarOrchestrator:
         self.daily_loss_track: float = 0.0
         self.daily_profit_track: float = 0.0
         self.trades_today: list[dict] = []
+        self._notified_entry_keys: set[str] = set()
 
-    def _safe_notify(self, message: str) -> None:
+    def _safe_notify(self, message: str, dedupe_key: str | None = None) -> None:
         try:
             if hasattr(self.notifier, "send_text"):
-                self.notifier.send_text(message)
+                try:
+                    self.notifier.send_text(message, dedupe_key=dedupe_key)
+                except TypeError:
+                    self.notifier.send_text(message)
         except Exception as exc:
             print(f"[Telegram notify error] {exc}")
+
+    def _notify_entry_once(self, pos: Any, candles: list[Any]) -> None:
+        coin = str(getattr(pos, "coin", "") or "").upper()
+        strike = getattr(pos, "strike", "")
+        opt = getattr(pos, "option_type", "")
+        entry_key = f"{self.session_id}:{coin}:{opt}:{strike}:{self._get_exec_trades_taken()}"
+        if entry_key in self._notified_entry_keys:
+            return
+        self._notified_entry_keys.add(entry_key)
+        self.exec_bot.notify_trade_entry(pos, candles)
 
     def _get_exec_trades_taken(self) -> int:
         val = getattr(self.exec_bot, "trades_taken", 0)
@@ -189,15 +209,17 @@ class PulsarOrchestrator:
         self.daily_loss_track = 0.0
         self.daily_profit_track = 0.0
         self.trades_today = []
+        self._notified_entry_keys.clear()
         if hasattr(self.exec_bot, "reset_session"):
             self.exec_bot.reset_session(self.cfg.pulsar.initial_capital_inr)
         self._safe_notify(
-            f"Good Morning! Pulsar Bot Started (AUTO) — Session ID: {self.session_id}"
+            f"Good Morning! Pulsar Bot Started (AUTO) — Session ID: {self.session_id}",
+            dedupe_key=f"start:{self.session_id}",
         )
 
     def stop(self) -> None:
         self.stop_requested = True
-        self._safe_notify("Pulsar Bot Stopped")
+        self._safe_notify("Pulsar Bot Stopped", dedupe_key=f"stop:{self.session_id}")
 
     def run(self) -> None:
         start_lbl = fmt_ist(self.window.start_dt, "%H:%M:%S IST")
@@ -260,7 +282,8 @@ class PulsarOrchestrator:
         loss_limit_inr = loss_limit_pct * capital / 100.0
         if self.daily_loss_track >= loss_limit_inr:
             self._safe_notify(
-                f"DAILY LOSS LIMIT REACHED: {loss_limit_pct:.0f}% of {capital:,.0f} INR lost."
+                f"DAILY LOSS LIMIT REACHED: {loss_limit_pct:.0f}% of {capital:,.0f} INR lost.",
+                dedupe_key=f"loss_limit:{self.session_id}",
             )
             self.stop_requested = True
             return False
@@ -268,7 +291,8 @@ class PulsarOrchestrator:
         profit_target_inr = profit_target_pct * capital / 100.0
         if self.daily_profit_track >= profit_target_inr:
             self._safe_notify(
-                f"DAILY PROFIT TARGET REACHED: {profit_target_pct:.0f}% of {capital:,.0f} INR reached."
+                f"DAILY PROFIT TARGET REACHED: {profit_target_pct:.0f}% of {capital:,.0f} INR reached.",
+                dedupe_key=f"profit_target:{self.session_id}",
             )
             self.stop_requested = True
             return False
@@ -357,7 +381,7 @@ class PulsarOrchestrator:
                         "timestamp": fmt_ist(),
                     }
                 )
-                self.exec_bot.notify_trade_entry(pos, report.candles)
+                self._notify_entry_once(pos, report.candles)
             except ValueError as exc:
                 print(f"[Exec skipped] {exc}")
 
@@ -411,7 +435,7 @@ class PulsarOrchestrator:
                     [],
                     allocation=self._determine_allocation(),
                 )
-                self.exec_bot.notify_trade_entry(pos, [])
+                self._notify_entry_once(pos, [])
             except ValueError as exc:
                 print(f"[Emergency trade skipped] {exc}")
         elif category == "negative" and getattr(news_cfg, "negative_square_off_25sl", False):
@@ -426,12 +450,14 @@ class PulsarOrchestrator:
                         f"EMERGENCY: Negative news - {news_result.get('reason', '')}",
                     )
                     self._safe_notify(
-                        f"EMERGENCY SQUARE-OFF: {coin_pos} closed with 25% stop-loss on negative news"
+                        f"EMERGENCY SQUARE-OFF: {coin_pos} closed with 25% stop-loss on negative news",
+                        dedupe_key=f"emerg_sq:{self.session_id}:{coin_pos}",
                     )
                 except ValueError:
                     pass
 
     def _poll_telegram(self) -> None:
+        # Autonomous mode: do not poll or execute manual Telegram buy/confirm actions.
         return
 
     def _resolve_pending_id(self, payload: str) -> str:
@@ -441,68 +467,6 @@ class PulsarOrchestrator:
             if payload and (pid.startswith(payload) or item.decision.coin.upper() == payload.upper()):
                 return pid
         return next(iter(self.pending.keys()), "")
-
-    def _take_pending(self, pending_id: str, custom_premium_inr: float | None = None) -> None:
-        item = self.pending.pop(pending_id, None)
-        if not item:
-            return
-        contract = item.decision.contract
-        if not contract:
-            return
-        if custom_premium_inr is not None and custom_premium_inr > 0:
-            contract.premium_inr = custom_premium_inr
-        allocation = self._determine_allocation()
-        try:
-            pos = self._safe_open_position(
-                contract,
-                item.spot_usd,
-                item.decision.summary,
-                list(item.candles),
-                allocation=allocation,
-                confidence=getattr(item.decision, "avg_confidence", None),
-            )
-        except ValueError as exc:
-            print(f"[Pending exec skipped] {exc}")
-            return
-        self.daily_trades_taken = self._get_exec_trades_taken()
-        self.trades_today.append(
-            {
-                "coin": item.decision.coin,
-                "action": item.decision.action,
-                "allocation": allocation,
-                "premium": contract.premium_inr,
-                "timestamp": fmt_ist(),
-            }
-        )
-        self.exec_bot.notify_trade_entry(pos, item.candles)
-
-    def _manual_buy(self, coin: str, option_type: str, custom_premium_inr: float | None = None) -> None:
-        coin_u = coin.upper()
-        q = self.latest_quotes.get(coin_u)
-        spot_usd = q.ltp if q else 100.0
-        contract = self.chain.select_contract(
-            coin=coin_u,
-            option_type=option_type.upper(),
-            spot_usd=spot_usd,
-            atr_pct=2.0,
-            usd_inr_rate=self.usd_inr_rate,
-        )
-        if custom_premium_inr is not None and custom_premium_inr > 0:
-            contract.premium_inr = custom_premium_inr
-        allocation = self._determine_allocation()
-        try:
-            pos = self._safe_open_position(
-                contract,
-                spot_usd,
-                f"MANUAL {option_type.upper()} {coin_u}",
-                self.latest_candles.get(coin_u, []),
-                allocation=allocation,
-            )
-        except ValueError as exc:
-            print(f"[Manual buy skipped] {exc}")
-            return
-        self.daily_trades_taken = self._get_exec_trades_taken()
-        self.exec_bot.notify_trade_entry(pos, self.latest_candles.get(coin_u, []))
 
     def _exit_positions(
         self,
@@ -527,6 +491,7 @@ class PulsarOrchestrator:
             self.exec_bot.close_position(c, mark, reason, self.latest_candles.get(c, ()))
 
     def handle_action(self, act: object) -> None:
+        """Autonomous mode: ignore manual buy/confirm actions; allow /stop only."""
         if act is None:
             return
         if isinstance(act, dict):
@@ -549,21 +514,12 @@ class PulsarOrchestrator:
             callback_id = getattr(act, "callback_id", None) or getattr(act, "callback_query_id", None)
 
         if kind in ("confirm_yes", "confirm", "take", "accept", "buy_pending", "yes", "approve"):
-            pending_id = self._resolve_pending_id(payload)
-            if pending_id:
-                self._take_pending(pending_id)
-            else:
-                parts = [p for p in payload.replace(":", " ").split() if p]
-                if len(parts) >= 2 and parts[1].upper() in ("CE", "PE"):
-                    self._manual_buy(parts[0], parts[1])
-                else:
-                    default_coin = self.cfg.universe.coins[0] if self.cfg.universe.coins else "BTC"
-                    self._manual_buy(default_coin, "CE")
+            self.pending.clear()
             if callback_id and hasattr(self.notifier, "answer_callback"):
                 try:
-                    self.notifier.answer_callback(callback_id, "Trade confirmed")
-                except Exception as exc:
-                    print(f"[Telegram callback error] {exc}")
+                    self.notifier.answer_callback(callback_id, "AUTO mode: manual buy disabled")
+                except Exception:
+                    pass
             return
 
         if kind in ("confirm_no", "skip", "reject", "decline", "no", "cancel"):
@@ -574,9 +530,9 @@ class PulsarOrchestrator:
                 self.pending.clear()
             if callback_id and hasattr(self.notifier, "answer_callback"):
                 try:
-                    self.notifier.answer_callback(callback_id, "Skipped")
-                except Exception as exc:
-                    print(f"[Telegram callback error] {exc}")
+                    self.notifier.answer_callback(callback_id, "Ignored")
+                except Exception:
+                    pass
             return
 
         if kind in ("command", "cmd") or payload.startswith("/"):
@@ -584,12 +540,8 @@ class PulsarOrchestrator:
             if not tokens:
                 return
             cmd = tokens[0].lower()
-            if cmd == "/buy" and len(tokens) >= 3:
-                price = float(tokens[3]) if len(tokens) >= 4 else None
-                self._manual_buy(tokens[1], tokens[2], price)
-            elif cmd == "/exit":
-                coin = tokens[1] if len(tokens) >= 2 else None
-                self._exit_positions(coin, "Manual /exit command")
+            if cmd == "/buy":
+                print("[AUTO mode] Manual /buy ignored; trades are opened autonomously only.")
             elif cmd == "/stop":
                 self.stop_requested = True
 
