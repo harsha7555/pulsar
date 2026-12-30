@@ -5,18 +5,20 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
-  schedule:
-    - cron: "0 */6 * * *"
   workflow_dispatch:
     inputs:
+      run_hours:
+        description: "How many hours to run the bot (e.g. 1, 2, 3, 4; max 5.75)"
+        required: true
+        default: "2"
       mode:
         description: "Run mode: loop or once"
         required: false
         default: "loop"
       loop_minutes:
-        description: "Loop duration in minutes when mode=loop (max 345)"
+        description: "Optional minute override (0-345); leave blank to use run_hours"
         required: false
-        default: "120"
+        default: ""
       poll_seconds:
         description: "Seconds between loop cycles"
         required: false
@@ -56,9 +58,9 @@ jobs:
 
   pulsar-trade:
     needs: test
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
-    timeout-minutes: 135
+    timeout-minutes: 360
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
@@ -87,7 +89,7 @@ jobs:
           restore-keys: |
             pulsar-state-${{ github.ref_name }}-
 
-      - name: Run Pulsar paper trading bot (2h AUTO loop)
+      - name: Run Pulsar paper trading bot (AUTO loop)
         env:
           PYTHONUNBUFFERED: "1"
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
@@ -95,8 +97,9 @@ jobs:
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           COINDCX_API_KEY: ${{ secrets.COINDCX_API_KEY }}
           COINDCX_API_SECRET: ${{ secrets.COINDCX_API_SECRET }}
+          RUN_HOURS: ${{ github.event.inputs.run_hours || '2' }}
           RUN_MODE: ${{ github.event.inputs.mode || 'loop' }}
-          LOOP_MINUTES: ${{ github.event.inputs.loop_minutes || '120' }}
+          LOOP_MINUTES: ${{ github.event.inputs.loop_minutes || '' }}
           POLL_SECONDS: ${{ github.event.inputs.poll_seconds || '60' }}
         run: |
           python -u - <<'EOF'
@@ -210,21 +213,28 @@ jobs:
               return False
 
           mode = os.environ.get("RUN_MODE", "loop").strip()
-          loop_minutes = max(0, min(345, int(os.environ.get("LOOP_MINUTES", "120") or "120")))
+          raw_minutes = os.environ.get("LOOP_MINUTES", "").strip()
+          if raw_minutes:
+              loop_minutes = max(0.0, min(345.0, float(raw_minutes)))
+              run_hours = round(loop_minutes / 60.0, 2)
+          else:
+              run_hours = max(0.0, min(5.75, float(os.environ.get("RUN_HOURS", "2") or "2")))
+              loop_minutes = run_hours * 60.0
+
           poll_seconds = max(5, int(os.environ.get("POLL_SECONDS", "60") or "60"))
           session_id = getattr(orch, "session_id", f"PULSAR-{int(time.time())}")
-          session_notes = []
+          session_notes = [f"Configured duration: {run_hours}h ({loop_minutes:.0f}m)."]
 
           send_telegram_text(
               token,
               target,
-              f"Pulsar AUTO {mode} started ({loop_minutes}m, poll {poll_seconds}s) — Session {session_id}",
+              f"Pulsar AUTO {mode} started for {run_hours}h ({loop_minutes:.0f}m, poll {poll_seconds}s) — Session {session_id}",
           )
 
           if mode != "loop" or loop_minutes == 0:
               _run_cycle()
           else:
-              deadline = time.monotonic() + (loop_minutes * 60)
+              deadline = time.monotonic() + (loop_minutes * 60.0)
               cycle = 0
               while time.monotonic() < deadline and not getattr(orch, "stop_requested", False):
                   cycle += 1
@@ -247,7 +257,7 @@ jobs:
           render_eod_png(summary, eod_png_path)
 
           caption = (
-              f"EOD Report — {session_id} | Trades: {summary['trades_taken']} | "
+              f"EOD Report — {session_id} | Ran: {run_hours}h | Trades: {summary['trades_taken']} | "
               f"Cash Left: INR {summary['cash_left']:,.2f} | Net PnL: INR {summary['net_pnl']:+,.2f}"
           )
           sent_photo = send_telegram_photo(token, target, eod_png_path, caption=caption)
