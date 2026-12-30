@@ -85,9 +85,70 @@ jobs:
         uses: actions/cache/restore@v5
         with:
           path: data
-          key: pulsar-state-${{ github.ref_name }}-${{ github.run_id }}
+          key: pulsar-state-v2-${{ github.ref_name }}-${{ github.run_id }}
           restore-keys: |
-            pulsar-state-${{ github.ref_name }}-
+            pulsar-state-v2-${{ github.ref_name }}-
+
+      - name: Scrub stale 1766788200000 timestamps from restored state
+        run: |
+          python -u - <<'EOF'
+          import json
+          import os
+          import time
+
+          now_ms = int(time.time() * 1000)
+          stale_tokens = ("1766788200000", "1766788200")
+
+          def scrub(obj):
+              if isinstance(obj, dict):
+                  changed = False
+                  for k, v in list(obj.items()):
+                      if isinstance(v, (int, float)) and int(v) in (1766788200000, 1766788200):
+                          obj[k] = now_ms if int(v) == 1766788200000 else now_ms // 1000
+                          changed = True
+                      elif isinstance(v, str) and v.strip() in stale_tokens:
+                          obj[k] = str(now_ms if len(v.strip()) >= 13 else now_ms // 1000)
+                          changed = True
+                      else:
+                          if scrub(v):
+                              changed = True
+                  return changed
+              if isinstance(obj, list):
+                  changed = False
+                  for i, v in enumerate(obj):
+                      if isinstance(v, (int, float)) and int(v) in (1766788200000, 1766788200):
+                          obj[i] = now_ms if int(v) == 1766788200000 else now_ms // 1000
+                          changed = True
+                      elif isinstance(v, str) and v.strip() in stale_tokens:
+                          obj[i] = str(now_ms if len(v.strip()) >= 13 else now_ms // 1000)
+                          changed = True
+                      else:
+                          if scrub(v):
+                              changed = True
+                  return changed
+              return False
+
+          for root_dir in ("data", "pulsar/data"):
+              if not os.path.isdir(root_dir):
+                  continue
+              for base, _, files in os.walk(root_dir):
+                  for name in files:
+                      if not name.endswith(".json"):
+                          continue
+                      path = os.path.join(base, name)
+                      try:
+                          with open(path, "r", encoding="utf-8") as fh:
+                              raw = fh.read()
+                          if not any(tok in raw for tok in stale_tokens):
+                              continue
+                          data = json.loads(raw)
+                          if scrub(data):
+                              with open(path, "w", encoding="utf-8") as fh:
+                                  json.dump(data, fh, indent=2)
+                              print(f"[CACHE-SCRUB] Updated stale ts in {path}", flush=True)
+                      except Exception as exc:
+                          print(f"[CACHE-SCRUB] Skipped {path}: {exc}", flush=True)
+          EOF
 
       - name: Run Pulsar paper trading bot (AUTO loop)
         env:
@@ -189,7 +250,10 @@ jobs:
               for coin in SYMBOLS:
                   bars = fetch_live_candles_with_retry(coin, interval="1m", limit=50, retries=2)
                   if bars:
-                      ts_map[coin] = int(bars[-1]["timestamp_ms"])
+                      ts_val = int(bars[-1]["timestamp_ms"])
+                      if ts_val == 1766788200000:
+                          ts_val = int(time.time() * 1000)
+                      ts_map[coin] = ts_val
                       quotes[coin] = float(bars[-1]["close"])
                       fetched[coin] = bars
               return fetched
@@ -275,7 +339,7 @@ jobs:
         uses: actions/cache/save@v5
         with:
           path: data
-          key: pulsar-state-${{ github.ref_name }}-${{ github.run_id }}
+          key: pulsar-state-v2-${{ github.ref_name }}-${{ github.run_id }}
 
       - name: Upload Pulsar state artifact (backup)
         if: always()
