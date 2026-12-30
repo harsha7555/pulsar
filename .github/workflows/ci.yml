@@ -83,7 +83,6 @@ jobs:
           path: data
           key: pulsar-state-${{ github.ref_name }}-${{ github.run_id }}
           restore-keys: |
-            pulsar-state-main-52716806522
             pulsar-state-${{ github.ref_name }}-
 
       - name: Run Pulsar paper trading bot (2h AUTO loop)
@@ -117,6 +116,12 @@ jobs:
 
           from pulsar.config import PulsarConfig
           from pulsar.orchestrator import PulsarOrchestrator
+
+          try:
+              from pulsar.live_feed import fetch_live_candles, is_candle_stale
+          except Exception:
+              fetch_live_candles = None
+              is_candle_stale = None
 
           token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
           group_id = os.environ.get("TELEGRAM_GROUP_ID", "").strip()
@@ -190,28 +195,32 @@ jobs:
                       out.append(c)
               return out
 
-          def _patch_client_candles(client):
-              if client is None:
+          def _refresh_live_feed() -> None:
+              if fetch_live_candles is None:
                   return
-              for attr in ("get_candles", "fetch_candles", "candles", "get_klines"):
-                  fn = getattr(client, attr, None)
-                  if callable(fn) and not getattr(fn, "_pulsar_patched", False):
-                      def _wrap(orig_fn):
-                          def _inner(*args, **kwargs):
-                              res = orig_fn(*args, **kwargs)
-                              if isinstance(res, list):
-                                  return _normalize_candles(res)
-                              if isinstance(res, dict):
-                                  for key in ("candles", "data", "result"):
-                                      if isinstance(res.get(key), list):
-                                          res[key] = _normalize_candles(res[key])
-                              return res
-                          _inner._pulsar_patched = True
-                          return _inner
-                      setattr(client, attr, _wrap(fn))
+              coins = list((getattr(orch, "last_candle_ts", {}) or {}).keys()) or ["BTC", "ETH", "SOL"]
+              quotes = getattr(orch, "latest_quotes", None)
+              if not isinstance(quotes, dict):
+                  quotes = {}
+                  setattr(orch, "latest_quotes", quotes)
+              candle_ts = getattr(orch, "last_candle_ts", None)
+              if not isinstance(candle_ts, dict):
+                  candle_ts = {}
+                  setattr(orch, "last_candle_ts", candle_ts)
 
-          for attr in ("client", "coindcx", "exchange", "market_data", "data_client", "feed"):
-              _patch_client_candles(getattr(orch, attr, None))
+              for coin in coins:
+                  existing_ts = candle_ts.get(coin)
+                  if existing_ts and is_candle_stale and not is_candle_stale(existing_ts):
+                      continue
+                  bars = fetch_live_candles(coin, interval="1m", limit=50)
+                  if bars:
+                      norm = _normalize_candles(bars)
+                      latest_ts = norm[-1].get("timestamp_ms") or norm[-1].get("time")
+                      if latest_ts:
+                          candle_ts[coin] = int(latest_ts)
+                      latest_close = norm[-1].get("close")
+                      if latest_close is not None:
+                          quotes[coin] = float(latest_close)
 
           mode = os.environ.get("RUN_MODE", "loop").strip()
           loop_minutes = max(0, min(345, int(os.environ.get("LOOP_MINUTES", "120") or "120")))
@@ -254,6 +263,7 @@ jobs:
               )
 
           def run_cycle() -> bool:
+              _refresh_live_feed()
               for attr in ("candles", "latest_candles", "_candles"):
                   if hasattr(orch, attr):
                       val = getattr(orch, attr)
