@@ -98,7 +98,9 @@ jobs:
           POLL_SECONDS: ${{ github.event.inputs.poll_seconds || '60' }}
         run: |
           python -u - <<'EOF'
+          import glob
           import inspect
+          import json
           import os
           import sys
           import time
@@ -114,9 +116,7 @@ jobs:
               if os.path.isdir(os.path.join(candidate, "pulsar")) and candidate not in sys.path:
                   sys.path.insert(0, candidate)
 
-          from pulsar.config import PulsarConfig
-          from pulsar.orchestrator import PulsarOrchestrator
-
+          FROZEN_TS = 1766788200000
           CANDLES_URL = "https://public.coindcx.com/market_data/candles/"
           DEFAULT_PAIRS = {
               "BTC": "B-BTC_USDT",
@@ -125,8 +125,45 @@ jobs:
           }
           _FEED_LOGGED = set()
 
+          def _scrub_frozen_state(obj):
+              if isinstance(obj, dict):
+                  changed = False
+                  for k, v in list(obj.items()):
+                      if isinstance(v, (int, float)) and int(v) == FROZEN_TS:
+                          obj[k] = 0
+                          changed = True
+                      elif isinstance(v, (dict, list)):
+                          if _scrub_frozen_state(v):
+                              changed = True
+                  return changed
+              if isinstance(obj, list):
+                  changed = False
+                  for idx, v in enumerate(obj):
+                      if isinstance(v, (int, float)) and int(v) == FROZEN_TS:
+                          obj[idx] = 0
+                          changed = True
+                      elif isinstance(v, (dict, list)):
+                          if _scrub_frozen_state(v):
+                              changed = True
+                  return changed
+              return False
+
+          for state_path in glob.glob("data/**/*.json", recursive=True) + glob.glob("data/*.json"):
+              try:
+                  with open(state_path, "r", encoding="utf-8") as f:
+                      data = json.load(f)
+                  if _scrub_frozen_state(data):
+                      with open(state_path, "w", encoding="utf-8") as f:
+                          json.dump(data, f, indent=2)
+                      print(f"[STATE-SCRUB] Cleared frozen ts in {state_path}", flush=True)
+              except Exception:
+                  pass
+
+          from pulsar.config import PulsarConfig
+          from pulsar.orchestrator import PulsarOrchestrator
+
           def is_candle_stale(timestamp_ms, max_age_minutes=15.0):
-              if not timestamp_ms:
+              if not timestamp_ms or int(timestamp_ms) == FROZEN_TS:
                   return True
               age_minutes = (time.time() * 1000.0 - float(timestamp_ms)) / 60000.0
               return age_minutes > max_age_minutes
@@ -259,38 +296,48 @@ jobs:
                       out.append(c)
               return out
 
-          def _refresh_live_feed() -> None:
-              coins = list((getattr(orch, "last_candle_ts", {}) or {}).keys()) or ["BTC", "ETH", "SOL"]
-              quotes = getattr(orch, "latest_quotes", None)
-              if not isinstance(quotes, dict):
-                  quotes = {}
-                  setattr(orch, "latest_quotes", quotes)
-              candle_ts = getattr(orch, "last_candle_ts", None)
-              if not isinstance(candle_ts, dict):
-                  candle_ts = {}
-                  setattr(orch, "last_candle_ts", candle_ts)
+          def _sync_ts_containers(obj, coin, latest_ts, latest_close, norm_bars):
+              if obj is None:
+                  return
+              for attr in ("last_candle_ts", "candle_ts", "closed_ts_map", "last_closed_ts"):
+                  d = getattr(obj, attr, None)
+                  if isinstance(d, dict):
+                      if coin in d or attr == "last_candle_ts":
+                          d[coin] = int(latest_ts)
+              q = getattr(obj, "latest_quotes", None)
+              if isinstance(q, dict) and latest_close is not None:
+                  q[coin] = float(latest_close)
+              for attr in ("candles_by_symbol", "candles_map", "history"):
+                  m = getattr(obj, attr, None)
+                  if isinstance(m, dict) and (coin in m or attr == "candles_by_symbol"):
+                      m[coin] = norm_bars
 
-              candles_map = getattr(orch, "candles_by_symbol", None)
-              if not isinstance(candles_map, dict):
-                  candles_map = {}
+          def _refresh_live_feed(force: bool = False) -> None:
+              ts_map = getattr(orch, "last_candle_ts", None)
+              coins = list(ts_map.keys()) if isinstance(ts_map, dict) and ts_map else ["BTC", "ETH", "SOL"]
+              if not isinstance(ts_map, dict):
+                  ts_map = {}
+                  setattr(orch, "last_candle_ts", ts_map)
+
+              targets = [orch]
+              for sub_attr in ("exec_bot", "market_data", "data_client", "feed", "client", "coindcx", "exchange"):
+                  sub = getattr(orch, sub_attr, None)
+                  if sub is not None:
+                      targets.append(sub)
 
               for coin in coins:
-                  existing_ts = candle_ts.get(coin)
-                  if existing_ts and not is_candle_stale(existing_ts):
+                  existing_ts = ts_map.get(coin)
+                  if not force and existing_ts and not is_candle_stale(existing_ts):
                       continue
                   bars = fetch_live_candles(coin, interval="1m", limit=50)
-                  if bars:
-                      norm = _normalize_candles(bars)
-                      latest_ts = norm[-1].get("timestamp_ms") or norm[-1].get("time")
-                      if latest_ts:
-                          candle_ts[coin] = int(latest_ts)
-                      latest_close = norm[-1].get("close")
-                      if latest_close is not None:
-                          quotes[coin] = float(latest_close)
-                      candles_map[coin] = norm
-
-              if candles_map and hasattr(orch, "candles_by_symbol"):
-                  setattr(orch, "candles_by_symbol", candles_map)
+                  if not bars:
+                      continue
+                  norm = _normalize_candles(bars)
+                  latest_ts = int(norm[-1].get("timestamp_ms") or norm[-1].get("time") or 0)
+                  latest_close = norm[-1].get("close")
+                  if latest_ts:
+                      for t_obj in targets:
+                          _sync_ts_containers(t_obj, coin, latest_ts, latest_close, norm)
 
           mode = os.environ.get("RUN_MODE", "loop").strip()
           loop_minutes = max(0, min(345, int(os.environ.get("LOOP_MINUTES", "120") or "120")))
@@ -333,19 +380,25 @@ jobs:
               )
 
           def run_cycle() -> bool:
-              _refresh_live_feed()
+              _refresh_live_feed(force=True)
               for attr in ("candles", "latest_candles", "_candles"):
                   if hasattr(orch, attr):
                       val = getattr(orch, attr)
                       if isinstance(val, list):
                           setattr(orch, attr, _normalize_candles(val))
+              ran_step = False
               for name in ("step_once", "run_once", "tick", "cycle"):
                   fn = getattr(orch, name, None)
                   if callable(fn):
                       fn()
-                      return True
-              orch.run()
-              return False
+                      ran_step = True
+                      break
+              if not ran_step:
+                  orch.run()
+                  _refresh_live_feed(force=True)
+                  return False
+              _refresh_live_feed(force=False)
+              return True
 
           if mode != "loop" or loop_minutes == 0:
               run_cycle()
