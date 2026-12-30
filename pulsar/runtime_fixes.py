@@ -20,6 +20,34 @@ SYMBOL_RE = re.compile(r"contract_symbol='([^']+)'")
 STALE_TS_MS = 1766788200000
 
 
+def _trade_field(trade: Any, *names: str, default: Any = None) -> Any:
+    if isinstance(trade, dict):
+        for name in names:
+            if name in trade and trade[name] is not None:
+                return trade[name]
+        return default
+    for name in names:
+        val = getattr(trade, name, None)
+        if val is not None:
+            return val
+    return default
+
+
+def _trade_pnl(trade: Any) -> float:
+    raw = _trade_field(
+        trade,
+        "net_pnl_inr",
+        "realized_pnl_inr",
+        "pnl_inr",
+        "pnl",
+        default=0.0,
+    )
+    try:
+        return float(raw or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
 def extract_contract_symbol(contract_or_pos: Any) -> str:
     if isinstance(contract_or_pos, dict):
         raw = (
@@ -221,7 +249,10 @@ def auto_close_open_positions(
     latest_candles = getattr(orch, "latest_candles", {}) or {}
     has_premium_fn = callable(getattr(exec_bot, "current_premium_inr", None))
     has_close_fn = callable(getattr(exec_bot, "close_position", None))
-    initial_cap = float(getattr(getattr(getattr(orch, "cfg", None), "pulsar", None), "initial_capital_inr", 100000.0) or 100000.0)
+    initial_cap = float(
+        getattr(getattr(getattr(orch, "cfg", None), "pulsar", None), "initial_capital_inr", 100000.0)
+        or 100000.0
+    )
 
     cash = _read_cash(exec_bot, fallback_initial=initial_cap)
     realized_pnl = 0.0
@@ -263,9 +294,19 @@ def auto_close_open_positions(
         if has_close_fn:
             try:
                 exec_bot.close_position(symbol, mark_prem, reason, latest_candles.get(coin, ()))
+                if symbol not in positions and not any(
+                    extract_contract_symbol(t) == symbol for t in closed_log
+                ):
+                    closed_records.append({"contract": symbol, "reason": reason})
+                continue
             except Exception:
                 try:
                     exec_bot.close_position(coin, mark_prem, reason, latest_candles.get(coin, ()))
+                    if symbol not in positions and not any(
+                        extract_contract_symbol(t) == symbol for t in closed_log
+                    ):
+                        closed_records.append({"contract": symbol, "reason": reason})
+                    continue
                 except Exception as exc:
                     print(f"[EOD close fallback {symbol}] {exc}", flush=True)
 
@@ -284,11 +325,12 @@ def auto_close_open_positions(
         closed_records.append(record)
         positions.pop(contract, None)
 
-    for attr in ("cash_balance", "cash_inr", "available_cash_inr"):
-        if hasattr(exec_bot, attr) and float(getattr(exec_bot, attr, 0.0) or 0.0) <= 0.0:
-            setattr(exec_bot, attr, round(cash, 2))
-    if hasattr(exec_bot, "realized_pnl_inr") and float(getattr(exec_bot, "realized_pnl_inr", 0.0) or 0.0) == 0.0:
-        exec_bot.realized_pnl_inr = round(realized_pnl, 2)
+    if not has_close_fn:
+        for attr in ("cash_balance", "cash_inr", "available_cash_inr"):
+            if hasattr(exec_bot, attr) and float(getattr(exec_bot, attr, 0.0) or 0.0) <= 0.0:
+                setattr(exec_bot, attr, round(cash, 2))
+        if hasattr(exec_bot, "realized_pnl_inr") and float(getattr(exec_bot, "realized_pnl_inr", 0.0) or 0.0) == 0.0:
+            exec_bot.realized_pnl_inr = round(realized_pnl, 2)
     return closed_records
 
 
@@ -296,17 +338,26 @@ def summarize_session(orch: Any, session_id: str, extra_notes: list[str] | None 
     exec_bot = getattr(orch, "exec_bot", None)
     positions = normalize_positions_by_contract(exec_bot) if exec_bot is not None else {}
     closed_trades = list(getattr(exec_bot, "closed_trades", []) or []) if exec_bot is not None else []
-    wins = sum(1 for t in closed_trades if float(t.get("pnl", 0.0)) > 0)
-    losses = sum(1 for t in closed_trades if float(t.get("pnl", 0.0)) < 0)
+    pnls = [_trade_pnl(t) for t in closed_trades]
+    wins = sum(1 for p in pnls if p > 0)
+    losses = sum(1 for p in pnls if p < 0)
+
     realized_attr = getattr(exec_bot, "realized_pnl_inr", None) if exec_bot is not None else None
-    net_pnl = round(
-        float(realized_attr) if isinstance(realized_attr, (int, float)) and float(realized_attr) != 0.0
-        else sum(float(t.get("pnl", 0.0)) for t in closed_trades),
-        2,
+    if isinstance(realized_attr, (int, float)) and float(realized_attr) != 0.0:
+        net_pnl = round(float(realized_attr), 2)
+    else:
+        net_pnl = round(sum(pnls), 2)
+
+    initial_cap = float(
+        getattr(getattr(getattr(orch, "cfg", None), "pulsar", None), "initial_capital_inr", 100000.0)
+        or 100000.0
     )
-    initial_cap = float(getattr(getattr(getattr(orch, "cfg", None), "pulsar", None), "initial_capital_inr", 100000.0) or 100000.0)
     cash_left = _read_cash(exec_bot, fallback_initial=initial_cap) if exec_bot is not None else initial_cap
-    trades_taken = int(getattr(exec_bot, "trades_taken", len(closed_trades) + len(positions)) or 0) if exec_bot else 0
+    trades_taken = (
+        int(getattr(exec_bot, "trades_taken", len(closed_trades) + len(positions)) or 0)
+        if exec_bot
+        else 0
+    )
 
     notes = list(extra_notes or [])
     if not notes:
@@ -359,8 +410,11 @@ def render_eod_png(summary: dict[str, Any], out_path: str) -> str:
     draw.text((44, 274), "CLOSED & AUTO-SQUARED-OFF CONTRACTS", fill=(130, 195, 255), font=label_font)
     y = 310
     for trade in summary["closed_trades"][-7:]:
-        tag = format_expiry_tag(trade.get("contract", "UNKNOWN"))
-        line = f"• {tag}  |  {trade.get('reason', 'CLOSED')}  |  PnL: INR {float(trade.get('pnl', 0.0)):+,.2f}"
+        raw_contract = _trade_field(trade, "contract_symbol", "contract", "symbol", default="UNKNOWN")
+        reason = _trade_field(trade, "exit_reason", "reason", "status", default="CLOSED")
+        pnl = _trade_pnl(trade)
+        tag = format_expiry_tag(raw_contract)
+        line = f"• {tag}  |  {reason}  |  PnL: INR {pnl:+,.2f}"
         draw.text((44, y), line[:96], fill=(225, 232, 242), font=body_font)
         y += 28
     if not summary["closed_trades"]:
