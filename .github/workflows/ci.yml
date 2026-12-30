@@ -16,7 +16,7 @@ on:
       loop_minutes:
         description: "Loop duration in minutes when mode=loop (max 345)"
         required: false
-        default: "345"
+        default: "120"
       poll_seconds:
         description: "Seconds between loop cycles"
         required: false
@@ -38,22 +38,28 @@ jobs:
         with:
           python-version: "3.12"
           cache: "pip"
-          cache-dependency-path: "**/requirements.txt"
+          cache-dependency-path: pulsar/requirements.txt
 
       - name: Install dependencies
         timeout-minutes: 5
         run: |
           python -m pip install --upgrade pip --retries 2 --timeout 30
-          pip install --retries 2 --timeout 30 -r requirements.txt
+          if [ -f pulsar/requirements.txt ]; then
+            pip install --retries 2 --timeout 30 -r pulsar/requirements.txt
+          elif [ -f requirements.txt ]; then
+            pip install --retries 2 --timeout 30 -r requirements.txt
+          fi
 
       - name: Run Pulsar Bot unit tests
-        run: python -m unittest discover -s tests -v
+        env:
+          PYTHONUNBUFFERED: "1"
+        run: python -u -m unittest discover -s tests -v
 
   pulsar-trade:
     needs: test
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
-    timeout-minutes: 355
+    timeout-minutes: 135
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -63,13 +69,17 @@ jobs:
         with:
           python-version: "3.12"
           cache: "pip"
-          cache-dependency-path: "**/requirements.txt"
+          cache-dependency-path: pulsar/requirements.txt
 
       - name: Install dependencies
         timeout-minutes: 5
         run: |
           python -m pip install --upgrade pip --retries 2 --timeout 30
-          pip install --retries 2 --timeout 30 -r requirements.txt
+          if [ -f pulsar/requirements.txt ]; then
+            pip install --retries 2 --timeout 30 -r pulsar/requirements.txt
+          elif [ -f requirements.txt ]; then
+            pip install --retries 2 --timeout 30 -r requirements.txt
+          fi
 
       - name: Restore Pulsar state (latest artifact/cache)
         uses: actions/cache/restore@v4
@@ -80,24 +90,30 @@ jobs:
             pulsar-state-main-52716806522
             pulsar-state-${{ github.ref_name }}-
 
-      - name: Run Pulsar paper trading bot (6h AUTO loop)
+      - name: Run Pulsar paper trading bot (2h AUTO loop)
         env:
+          PYTHONUNBUFFERED: "1"
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_GROUP_ID: ${{ secrets.TELEGRAM_GROUP_ID }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           COINDCX_API_KEY: ${{ secrets.COINDCX_API_KEY }}
           COINDCX_API_SECRET: ${{ secrets.COINDCX_API_SECRET }}
           RUN_MODE: ${{ github.event.inputs.mode || 'loop' }}
-          LOOP_MINUTES: ${{ github.event.inputs.loop_minutes || '345' }}
+          LOOP_MINUTES: ${{ github.event.inputs.loop_minutes || '120' }}
           POLL_SECONDS: ${{ github.event.inputs.poll_seconds || '60' }}
         run: |
-          python - <<'EOF'
+          python -u - <<'EOF'
           import inspect
           import os
           import sys
           import time
           from datetime import datetime, timezone
           import requests
+
+          if hasattr(sys.stdout, "reconfigure"):
+              sys.stdout.reconfigure(line_buffering=True)
+          if hasattr(sys.stderr, "reconfigure"):
+              sys.stderr.reconfigure(line_buffering=True)
 
           for candidate in (".", "pulsar"):
               if os.path.isdir(os.path.join(candidate, "pulsar")) and candidate not in sys.path:
@@ -202,7 +218,7 @@ jobs:
               _patch_client_candles(getattr(orch, attr, None))
 
           mode = os.environ.get("RUN_MODE", "loop").strip()
-          loop_minutes = max(0, min(345, int(os.environ.get("LOOP_MINUTES", "345") or "345")))
+          loop_minutes = max(0, min(345, int(os.environ.get("LOOP_MINUTES", "120") or "120")))
           poll_seconds = max(5, int(os.environ.get("POLL_SECONDS", "60") or "60"))
 
           def ping(msg: str) -> None:
@@ -213,9 +229,9 @@ jobs:
                           json={"chat_id": target, "text": msg},
                           timeout=15,
                       )
-                      print(f"[TELEGRAM] HTTP {r.status_code} -> {r.text[:180]}")
+                      print(f"[TELEGRAM] HTTP {r.status_code} -> {r.text[:180]}", flush=True)
                   except Exception as exc:
-                      print(f"[TELEGRAM] ERROR -> {exc}")
+                      print(f"[TELEGRAM] ERROR -> {exc}", flush=True)
 
           def log_diag(tag: str = "AUTO-DIAG") -> None:
               exec_bot = getattr(orch, "exec_bot", None)
@@ -238,6 +254,7 @@ jobs:
                   "positions=", list((getattr(exec_bot, "positions", {}) or {}).keys()),
                   "loss=", getattr(exec_bot, "daily_loss_track", 0.0),
                   "profit=", getattr(exec_bot, "daily_profit_track", 0.0),
+                  flush=True,
               )
 
           def run_cycle() -> bool:
@@ -260,7 +277,7 @@ jobs:
           else:
               session_id = getattr(orch, "session_id", "pulsar-session")
               deadline = time.monotonic() + (loop_minutes * 60)
-              ping(f"Pulsar 6h AUTO loop started ({loop_minutes}m, poll {poll_seconds}s) — Session {session_id}")
+              ping(f"Pulsar AUTO loop started ({loop_minutes}m, poll {poll_seconds}s) — Session {session_id}")
               cycle = 0
               while time.monotonic() < deadline and not getattr(orch, "stop_requested", False):
                   cycle += 1
@@ -275,7 +292,7 @@ jobs:
                   time.sleep(min(poll_seconds, rem))
               exec_bot = getattr(orch, "exec_bot", None)
               ping(
-                  f"Pulsar 6h AUTO loop finished — Session {session_id} | "
+                  f"Pulsar AUTO loop finished — Session {session_id} | "
                   f"trades={getattr(exec_bot, 'trades_taken', None)} | "
                   f"open={list((getattr(exec_bot, 'positions', {}) or {}).keys())}"
               )
