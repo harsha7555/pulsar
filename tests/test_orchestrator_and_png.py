@@ -78,4 +78,103 @@ class _DummyExecBot:
     def notify_status(self, quotes, usd_inr_rate) -> None:
         return
 
-    def finalize(self, quotes, usd_inr_rate, candles
+    def finalize(self, quotes, usd_inr_rate, candles, force_square_off, reason) -> None:
+        self.notifications.append(f"finalize:{reason}")
+
+
+def _make_candles(count: int = 12) -> list[Candle]:
+    base = 1_735_000_000_000
+    return [
+        Candle(
+            timestamp_ms=base + i * 300_000,
+            open=100.0 + i,
+            high=102.5 + i,
+            low=99.0 + i,
+            close=101.5 + i,
+            volume=250.0 + i * 10,
+        )
+        for i in range(count)
+    ]
+
+
+class TestPulsarOrchestrator(unittest.TestCase):
+    def _build_orch(self) -> PulsarOrchestrator:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = PulsarConfig()
+            cfg.storage.db_path = str(Path(tmp) / "pulsar_test.db")
+            orch = PulsarOrchestrator(
+                cfg=cfg,
+                feed=_DummyFeed(),
+                notifier=_DummyNotifier(),
+            )
+            orch.exec_bot = _DummyExecBot()
+            orch.latest_quotes["BTC"] = SimpleNamespace(ltp=95000.0)
+            orch.latest_candles["BTC"] = _make_candles()
+            return orch
+
+    def test_manual_confirm_buy_exit_and_10_trade_cap(self) -> None:
+        orch = self._build_orch()
+        candles = _make_candles()
+        contract = OptionContract(
+            coin="BTC",
+            option_type="CE",
+            strike=95000.0,
+            premium_inr=1200.0,
+            lot_size=1,
+            expiry_label="WEEKLY",
+        )
+        decision = PulsarDecision(
+            coin="BTC",
+            action="BUY_CE",
+            contract=contract,
+            summary="Test CE signal",
+            avg_confidence=0.8,
+        )
+        pid = orch._queue_pending(decision, 95000.0, candles)
+
+        orch.handle_action(TelegramAction(kind="confirm_yes", payload=pid, callback_id="cb-1"))
+        self.assertEqual(orch.exec_bot.trades_taken, 1)
+        self.assertIn("BTC", orch.exec_bot.positions)
+
+        orch.handle_action(TelegramAction(kind="command", payload="/exit BTC", callback_id="cb-2"))
+        self.assertNotIn("BTC", orch.exec_bot.positions)
+
+        for i in range(12):
+            orch.handle_action(TelegramAction(kind="command", payload=f"/buy BTC CE", callback_id=f"cb-{i}"))
+        self.assertLessEqual(orch.exec_bot.trades_taken, 10)
+
+    def test_png_card_renders_with_candles_and_overlay(self) -> None:
+        candles = _make_candles(24)
+        card = CardData(
+            badge="BUY CE",
+            title="BTC 95000 CE",
+            subtitle="Autonomous paper execution",
+            timestamp_ist="2026-12-30 00:40:00 IST",
+            rows=[
+                ("Allocation", "INR 25,000"),
+                ("Entry", "INR 1,200"),
+                ("Daily PnL", "+INR 1,450"),
+            ],
+            accent="buy",
+            coin="BTC",
+            hero_value="+INR 1,450",
+            hero_sub="Target 30% / Loss 50%",
+            candles=candles,
+            overlay=TradeChartOverlay(
+                entry_price=105.0,
+                exit_price=118.0,
+                sl_price=98.0,
+                tp_price=125.0,
+                entry_label="ENTRY",
+                exit_label="EXIT",
+            ),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            out_path = Path(tmp) / "card.png"
+            render_card_png(card, out_path)
+            self.assertTrue(out_path.exists())
+            self.assertGreater(out_path.stat().st_size, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()
