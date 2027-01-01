@@ -6,7 +6,6 @@ from datetime import datetime, timezone
 from typing import Any
 
 from pulsar.bots.chain_bot import ChainBot
-from pulsar.bots.pulsar_core import PulsarCore
 from pulsar.runtime_fixes import (
     auto_close_open_positions,
     extract_contract_symbol,
@@ -38,7 +37,19 @@ class PulsarOrchestrator:
         self.exec_bot = exec_bot
         self.scout_bot = scout_bot
         self.alpha_suite = alpha_suite
-        self.pulsar = pulsar_bot if pulsar_bot is not None else PulsarCore(cfg)
+        if pulsar_bot is None:
+            try:
+                from pulsar.bots import pulsar_core as _pc_mod
+
+                cls = (
+                    getattr(_pc_mod, "PulsarCore", None)
+                    or getattr(_pc_mod, "PulsarConsensusBot", None)
+                    or getattr(_pc_mod, "PulsarBot", None)
+                )
+                pulsar_bot = cls(cfg) if callable(cls) else None
+            except Exception:
+                pulsar_bot = None
+        self.pulsar = pulsar_bot
         self.news_bot = news_bot
         self.feed = feed
         self.notifier = notifier
