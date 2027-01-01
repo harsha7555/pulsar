@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import os
 import time
 from datetime import datetime, timezone
 from typing import Any
@@ -11,16 +10,24 @@ from pulsar.runtime_fixes import (
     fetch_live_candles_with_retry,
     format_expiry_tag,
     normalize_positions_by_contract,
+    render_eod_png,
     sanitize_timestamp_ms,
     send_telegram_photo,
     send_telegram_text,
     summarize_session,
-    render_eod_png,
 )
 
 
 class PulsarOrchestrator:
-    def __init__(self, cfg: Any, exec_bot: Any, scout_bot: Any, alpha_suite: Any, pulsar_bot: Any, news_bot: Any) -> None:
+    def __init__(
+        self,
+        cfg: Any,
+        exec_bot: Any,
+        scout_bot: Any,
+        alpha_suite: Any,
+        pulsar_bot: Any,
+        news_bot: Any,
+    ) -> None:
         self.cfg = cfg
         self.exec_bot = exec_bot
         self.scout_bot = scout_bot
@@ -31,7 +38,9 @@ class PulsarOrchestrator:
         self.last_candle_ts: dict[str, int] = {}
         self.latest_quotes: dict[str, Any] = {}
         self.latest_candles: dict[str, list[dict[str, Any]]] = {}
-        self.usd_inr_rate: float = float(getattr(getattr(cfg, "pulsar", None), "usd_inr_rate", 85.0) or 85.0)
+        self.usd_inr_rate: float = float(
+            getattr(getattr(cfg, "pulsar", None), "usd_inr_rate", 85.0) or 85.0
+        )
         self.session_id: str = f"PULSAR-{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}"
         self.entered_contracts_this_cycle: set[str] = set()
 
@@ -48,7 +57,7 @@ class PulsarOrchestrator:
         sym = extract_contract_symbol(contract).upper()
         if not sym:
             return True
-        if sym in cycle_seen:
+        if sym in cycle_seen or sym in self.entered_contracts_this_cycle:
             return True
         if sym in self._open_contract_set():
             return True
@@ -98,7 +107,6 @@ class PulsarOrchestrator:
         if not symbol:
             return False
 
-        # Fix 1: Re-verify both same-cycle and active-ledger duplicates immediately before opening.
         if self._is_contract_blocked(symbol, cycle_seen):
             print(f"[Exec skipped] Duplicate contract guard blocked {symbol}", flush=True)
             return False
@@ -120,9 +128,17 @@ class PulsarOrchestrator:
 
         opened = False
         if callable(getattr(self.exec_bot, "open_position", None)):
-            opened = bool(self.exec_bot.open_position(symbol, side, spot_ltp, self.usd_inr_rate, alloc_inr, meta))
+            opened = bool(
+                self.exec_bot.open_position(
+                    symbol, side, spot_ltp, self.usd_inr_rate, alloc_inr, meta
+                )
+            )
         elif callable(getattr(self.exec_bot, "enter_trade", None)):
-            opened = bool(self.exec_bot.enter_trade(symbol, side, spot_ltp, self.usd_inr_rate, alloc_inr, meta))
+            opened = bool(
+                self.exec_bot.enter_trade(
+                    symbol, side, spot_ltp, self.usd_inr_rate, alloc_inr, meta
+                )
+            )
 
         if opened:
             normalize_positions_by_contract(self.exec_bot)
@@ -132,7 +148,9 @@ class PulsarOrchestrator:
         return opened
 
     def _check_emergency_news(self, cycle_seen: set[str]) -> None:
-        if self.news_bot is None or not callable(getattr(self.news_bot, "poll_emergency_signal", None)):
+        if self.news_bot is None or not callable(
+            getattr(self.news_bot, "poll_emergency_signal", None)
+        ):
             return
         signal = self.news_bot.poll_emergency_signal()
         if not isinstance(signal, dict):
@@ -143,7 +161,9 @@ class PulsarOrchestrator:
             coin = contract.split("-")[0] if "-" in contract else "BTC"
             spot_ltp = float(self.latest_quotes.get(coin) or 0.0)
             if contract and spot_ltp > 0 and not self._is_contract_blocked(contract, cycle_seen):
-                self._safe_open_position(contract, "CE", spot_ltp, {"source": "news_emergency"}, cycle_seen)
+                self._safe_open_position(
+                    contract, "CE", spot_ltp, {"source": "news_emergency"}, cycle_seen
+                )
 
     def step_once(self, interval: str = "1m") -> None:
         cycle_seen: set[str] = set()
@@ -152,7 +172,9 @@ class PulsarOrchestrator:
         if self.stop_requested or not self._check_daily_limits():
             return
 
-        coins = list(getattr(getattr(self.cfg, "pulsar", None), "coins", ("BTC", "ETH", "SOL")))
+        coins = list(
+            getattr(getattr(self.cfg, "pulsar", None), "coins", ("BTC", "ETH", "SOL"))
+        )
         reports: list[Any] = []
 
         for coin in coins:
@@ -193,7 +215,9 @@ class PulsarOrchestrator:
             if not coin_u or not candles or spot_ltp <= 0:
                 continue
 
-            votes = self.alpha_suite.evaluate(coin_u, candles, report) if self.alpha_suite else []
+            votes = (
+                self.alpha_suite.evaluate(coin_u, candles, report) if self.alpha_suite else []
+            )
             decision = self.pulsar.decide(report, votes) if self.pulsar else None
             if decision is None:
                 continue
