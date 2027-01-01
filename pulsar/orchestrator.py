@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import time
+import uuid
 from datetime import datetime, timezone
 from typing import Any
 
+from pulsar.bots.chain_bot import ChainBot
+from pulsar.bots.pulsar_core import PulsarCore
 from pulsar.runtime_fixes import (
     auto_close_open_positions,
     extract_contract_symbol,
@@ -21,34 +24,47 @@ from pulsar.runtime_fixes import (
 class PulsarOrchestrator:
     def __init__(
         self,
-        cfg: Any,
-        exec_bot: Any,
-        scout_bot: Any,
-        alpha_suite: Any,
-        pulsar_bot: Any,
-        news_bot: Any,
+        cfg: Any = None,
+        exec_bot: Any = None,
+        scout_bot: Any = None,
+        alpha_suite: Any = None,
+        pulsar_bot: Any = None,
+        news_bot: Any = None,
         feed: Any = None,
+        notifier: Any = None,
         **kwargs: Any,
     ) -> None:
         self.cfg = cfg
         self.exec_bot = exec_bot
         self.scout_bot = scout_bot
         self.alpha_suite = alpha_suite
-        self.pulsar = pulsar_bot
+        self.pulsar = pulsar_bot if pulsar_bot is not None else PulsarCore(cfg)
         self.news_bot = news_bot
         self.feed = feed
+        self.notifier = notifier
         self.extra_deps = kwargs
+
+        pulsar_cfg = getattr(cfg, "pulsar", cfg)
+        self.chain = kwargs.get("chain") or ChainBot(pulsar_cfg)
+        self.mode: str = str(getattr(pulsar_cfg, "execution_mode", "AUTO") or "AUTO").upper()
+        self.max_trades_per_session: int = int(
+            getattr(pulsar_cfg, "max_trades_per_session", 10) or 10
+        )
+
         self.stop_requested = False
         self.last_candle_ts: dict[str, int] = {}
         self.latest_quotes: dict[str, Any] = {}
         self.latest_candles: dict[str, list[dict[str, Any]]] = {}
+        self.pending_confirmations: dict[str, dict[str, Any]] = {}
         self.usd_inr_rate: float = float(
-            getattr(getattr(cfg, "pulsar", None), "usd_inr_rate", 85.0) or 85.0
+            getattr(pulsar_cfg, "usd_inr_rate", 85.0) or 85.0
         )
         self.session_id: str = f"PULSAR-{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}"
         self.entered_contracts_this_cycle: set[str] = set()
 
     def _open_contract_set(self) -> set[str]:
+        if self.exec_bot is None:
+            return set()
         positions = normalize_positions_by_contract(self.exec_bot)
         open_syms: set[str] = set()
         for key, pos in positions.items():
@@ -57,18 +73,21 @@ class PulsarOrchestrator:
                 open_syms.add(sym.upper())
         return open_syms
 
-    def _is_contract_blocked(self, contract: Any, cycle_seen: set[str]) -> bool:
+    def _is_contract_blocked(self, contract: Any, cycle_seen: set[str] | None = None) -> bool:
+        seen = cycle_seen if cycle_seen is not None else set()
         sym = extract_contract_symbol(contract).upper()
         if not sym:
             return True
-        if sym in cycle_seen or sym in self.entered_contracts_this_cycle:
+        if sym in seen or sym in self.entered_contracts_this_cycle:
             return True
         if sym in self._open_contract_set():
             return True
         return False
 
     def _check_daily_limits(self) -> bool:
-        pulsar_cfg = getattr(self.cfg, "pulsar", None)
+        if self.exec_bot is None:
+            return True
+        pulsar_cfg = getattr(self.cfg, "pulsar", self.cfg)
         initial_cap = float(getattr(pulsar_cfg, "initial_capital_inr", 100000.0) or 100000.0)
         max_loss_pct = float(getattr(pulsar_cfg, "daily_loss_limit_pct", 50.0) or 50.0)
         target_pct = float(getattr(pulsar_cfg, "target_profit_pct", 30.0) or 30.0)
@@ -82,17 +101,20 @@ class PulsarOrchestrator:
             return False
         return True
 
-    def _compute_allocation_inr(self) -> float:
-        pulsar_cfg = getattr(self.cfg, "pulsar", None)
+    def _compute_allocation_inr(self, override_allocation: float | None = None) -> float:
+        if override_allocation is not None:
+            return round(float(override_allocation), 2)
+        pulsar_cfg = getattr(self.cfg, "pulsar", self.cfg)
         min_alloc = float(getattr(pulsar_cfg, "min_allocation_inr", 5000.0) or 5000.0)
         max_alloc = float(getattr(pulsar_cfg, "max_allocation_inr", 50000.0) or 50000.0)
 
         cash_raw: Any = None
-        for attr in ("cash_balance", "cash_inr", "available_cash_inr"):
-            val = getattr(self.exec_bot, attr, None)
-            if val is not None:
-                cash_raw = val
-                break
+        if self.exec_bot is not None:
+            for attr in ("cash_balance", "cash_inr", "available_cash_inr"):
+                val = getattr(self.exec_bot, attr, None)
+                if val is not None:
+                    cash_raw = val
+                    break
 
         cash = max_alloc if cash_raw is None else float(cash_raw)
         if cash <= 0:
@@ -102,55 +124,123 @@ class PulsarOrchestrator:
             return cash if cash >= 500.0 else 0.0
         return round(target, 2)
 
+    def _queue_pending(self, decision: Any, spot_usd: float, candles: Any = ()) -> str:
+        pid = uuid.uuid4().hex[:8]
+        self.pending_confirmations[pid] = {
+            "decision": decision,
+            "spot_usd": float(spot_usd),
+            "candles": list(candles or ()),
+        }
+        return pid
+
+    def handle_action(self, action: Any) -> None:
+        kind = str(getattr(action, "kind", "") or "").lower()
+        payload = str(getattr(action, "payload", "") or "").strip()
+        callback_id = str(getattr(action, "callback_id", "") or "")
+
+        if self.mode == "AUTO" and kind in {"confirm_yes", "confirm_no", "command"}:
+            if self.notifier is not None and callback_id:
+                self.notifier.answer_callback(callback_id, "AUTO mode active")
+            return
+
+        if kind == "confirm_yes":
+            item = self.pending_confirmations.pop(payload, None)
+            if item:
+                decision = item["decision"]
+                self._safe_open_position(
+                    getattr(decision, "contract", None),
+                    item["spot_usd"],
+                    getattr(decision, "summary", "MANUAL CE signal"),
+                    item["candles"],
+                )
+
+    def _exit_positions(self, coin: str, reason: str, candles: Any = ()) -> None:
+        if self.exec_bot is None:
+            return
+        coin_u = str(coin).upper()
+        positions = getattr(self.exec_bot, "positions", None)
+        if isinstance(positions, dict) and coin_u in positions:
+            pos = positions[coin_u]
+            mark = (
+                self.exec_bot.current_premium_inr(
+                    pos,
+                    float(getattr(self.latest_quotes.get(coin_u), "ltp", 0.0) or 0.0),
+                    self.usd_inr_rate,
+                )
+                if callable(getattr(self.exec_bot, "current_premium_inr", None))
+                else float(getattr(pos, "entry_premium_inr", 0.0) or 0.0)
+            )
+            if callable(getattr(self.exec_bot, "close_position", None)):
+                self.exec_bot.close_position(coin_u, mark, reason, candles=candles)
+            self.entered_contracts_this_cycle.discard(
+                extract_contract_symbol(pos).upper()
+            )
+
     def _safe_open_position(
         self,
         contract: Any,
-        side: str,
         spot_ltp: float,
-        meta: dict[str, Any],
-        cycle_seen: set[str],
-    ) -> bool:
+        summary_or_side: Any = "",
+        candles_or_meta: Any = (),
+        cycle_seen: set[str] | None = None,
+        allocation: float | None = None,
+    ) -> Any:
+        if self.exec_bot is None:
+            return None
+
+        seen = cycle_seen if cycle_seen is not None else set()
         symbol = extract_contract_symbol(contract).upper()
+        if not symbol and getattr(contract, "coin", None):
+            symbol = str(contract.coin).upper()
         if not symbol:
-            return False
+            return None
 
-        if self._is_contract_blocked(symbol, cycle_seen):
+        if self._is_contract_blocked(symbol, seen):
             print(f"[Exec skipped] Duplicate contract guard blocked {symbol}", flush=True)
-            return False
+            return None
 
-        pulsar_cfg = getattr(self.cfg, "pulsar", None)
-        max_trades = int(getattr(pulsar_cfg, "max_trades_per_session", 10) or 10)
         trades_taken = int(getattr(self.exec_bot, "trades_taken", 0) or 0)
-        if trades_taken >= max_trades:
-            print(f"[Exec skipped] Session trade cap reached ({trades_taken}/{max_trades})", flush=True)
-            return False
+        if trades_taken >= self.max_trades_per_session:
+            print(
+                f"[Exec skipped] Session trade cap reached ({trades_taken}/{self.max_trades_per_session})",
+                flush=True,
+            )
+            return None
 
-        alloc_inr = self._compute_allocation_inr()
+        alloc_inr = self._compute_allocation_inr(override_allocation=allocation)
         if alloc_inr <= 0:
             print(f"[Exec skipped] Insufficient allocation for {symbol}", flush=True)
-            return False
+            return None
 
-        cycle_seen.add(symbol)
+        seen.add(symbol)
         self.entered_contracts_this_cycle.add(symbol)
 
-        opened = False
+        opened: Any = None
         if callable(getattr(self.exec_bot, "open_position", None)):
-            opened = bool(
-                self.exec_bot.open_position(
+            try:
+                opened = self.exec_bot.open_position(
+                    contract,
+                    spot_ltp,
+                    summary_or_side,
+                    candles_or_meta,
+                    allocation_inr=alloc_inr,
+                )
+            except TypeError:
+                side = (
+                    str(summary_or_side or "CE").upper()
+                    if isinstance(summary_or_side, str)
+                    and summary_or_side.upper() in {"CE", "PE"}
+                    else str(getattr(contract, "option_type", "CE") or "CE").upper()
+                )
+                meta = candles_or_meta if isinstance(candles_or_meta, dict) else {}
+                opened = self.exec_bot.open_position(
                     symbol, side, spot_ltp, self.usd_inr_rate, alloc_inr, meta
                 )
-            )
-        elif callable(getattr(self.exec_bot, "enter_trade", None)):
-            opened = bool(
-                self.exec_bot.enter_trade(
-                    symbol, side, spot_ltp, self.usd_inr_rate, alloc_inr, meta
-                )
-            )
 
         if opened:
             normalize_positions_by_contract(self.exec_bot)
         else:
-            cycle_seen.discard(symbol)
+            seen.discard(symbol)
             self.entered_contracts_this_cycle.discard(symbol)
         return opened
 
@@ -164,15 +254,16 @@ class PulsarOrchestrator:
             return
         action = str(signal.get("action") or "").lower()
         if action == "positive_buy_ce":
-            contract = extract_contract_symbol(signal.get("contract") or "").upper()
-            coin = contract.split("-")[0] if "-" in contract else "BTC"
-            spot_ltp = float(self.latest_quotes.get(coin) or 0.0)
+            contract = signal.get("contract") or ""
+            coin = extract_contract_symbol(contract).split("-")[0] or "BTC"
+            raw_quote = self.latest_quotes.get(coin)
+            spot_ltp = float(getattr(raw_quote, "ltp", raw_quote) or 0.0)
             if contract and spot_ltp > 0 and not self._is_contract_blocked(contract, cycle_seen):
                 self._safe_open_position(
-                    contract, "CE", spot_ltp, {"source": "news_emergency"}, cycle_seen
+                    contract, spot_ltp, "news_emergency", (), cycle_seen=cycle_seen
                 )
 
-    def _fetch_candles_for_coin(self, coin_u: str, interval: str) -> list[dict[str, Any]]:
+    def _fetch_candles_for_coin(self, coin_u: str, interval: str) -> list[Any]:
         if self.feed is not None:
             for attr in ("get_candles", "fetch_candles", "candles"):
                 fn = getattr(self.feed, attr, None)
@@ -199,9 +290,8 @@ class PulsarOrchestrator:
         if self.stop_requested or not self._check_daily_limits():
             return
 
-        coins = list(
-            getattr(getattr(self.cfg, "pulsar", None), "coins", ("BTC", "ETH", "SOL"))
-        )
+        pulsar_cfg = getattr(self.cfg, "pulsar", self.cfg)
+        coins = list(getattr(pulsar_cfg, "coins", ("BTC", "ETH", "SOL")))
         reports: list[Any] = []
 
         for coin in coins:
@@ -211,13 +301,21 @@ class PulsarOrchestrator:
                 continue
 
             closed_candle = candles[-2]
-            closed_ts = sanitize_timestamp_ms(closed_candle.get("timestamp_ms"))
+            closed_ts = sanitize_timestamp_ms(
+                closed_candle.get("timestamp_ms")
+                if isinstance(closed_candle, dict)
+                else getattr(closed_candle, "timestamp_ms", 0)
+            )
             if self.last_candle_ts.get(coin_u) == closed_ts:
                 continue
 
             self.last_candle_ts[coin_u] = closed_ts
             self.latest_candles[coin_u] = candles
-            spot_ltp = float(candles[-1].get("close") or closed_candle.get("close") or 0.0)
+            last_candle = candles[-1]
+            spot_ltp = float(
+                (last_candle.get("close") if isinstance(last_candle, dict) else getattr(last_candle, "close", 0.0))
+                or 0.0
+            )
             if spot_ltp <= 0:
                 continue
             self.latest_quotes[coin_u] = spot_ltp
@@ -238,7 +336,8 @@ class PulsarOrchestrator:
         for report in ranked:
             coin_u = str(getattr(report, "coin", "")).upper()
             candles = self.latest_candles.get(coin_u)
-            spot_ltp = float(self.latest_quotes.get(coin_u) or 0.0)
+            raw_quote = self.latest_quotes.get(coin_u)
+            spot_ltp = float(getattr(raw_quote, "ltp", raw_quote) or 0.0)
             if not coin_u or not candles or spot_ltp <= 0:
                 continue
 
@@ -253,7 +352,7 @@ class PulsarOrchestrator:
             if action == "REJECT":
                 continue
 
-            contract = extract_contract_symbol(getattr(decision, "contract", "")).upper()
+            contract = getattr(decision, "contract", "")
             if not contract:
                 continue
 
@@ -261,13 +360,13 @@ class PulsarOrchestrator:
                 print(f"[Exec skipped] Duplicate open contract {contract}", flush=True)
                 continue
 
-            side = "PE" if "PE" in action else "CE"
-            meta = {
-                "votes": votes,
-                "confidence": getattr(decision, "confidence", None),
-                "expiry_tag": format_expiry_tag(contract),
-            }
-            self._safe_open_position(contract, side, spot_ltp, meta, cycle_seen)
+            self._safe_open_position(
+                contract,
+                spot_ltp,
+                getattr(decision, "summary", action),
+                candles,
+                cycle_seen=cycle_seen,
+            )
 
     def run_until_deadline(
         self,
