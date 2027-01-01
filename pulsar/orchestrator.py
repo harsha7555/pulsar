@@ -86,12 +86,15 @@ class PulsarOrchestrator:
         pulsar_cfg = getattr(self.cfg, "pulsar", None)
         min_alloc = float(getattr(pulsar_cfg, "min_allocation_inr", 5000.0) or 5000.0)
         max_alloc = float(getattr(pulsar_cfg, "max_allocation_inr", 50000.0) or 50000.0)
-        cash = float(
-            getattr(self.exec_bot, "cash_balance", None)
-            or getattr(self.exec_bot, "cash_inr", None)
-            or getattr(self.exec_bot, "available_cash_inr", None)
-            or max_alloc
-        )
+
+        cash_raw: Any = None
+        for attr in ("cash_balance", "cash_inr", "available_cash_inr"):
+            val = getattr(self.exec_bot, attr, None)
+            if val is not None:
+                cash_raw = val
+                break
+
+        cash = max_alloc if cash_raw is None else float(cash_raw)
         if cash <= 0:
             return 0.0
         target = min(max_alloc, cash * 0.5)
