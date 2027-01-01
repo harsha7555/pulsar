@@ -11,29 +11,90 @@ from PIL import Image, ImageDraw, ImageFont
 class CardData:
     contract: str = "BTC-01JAN27-49500-CE"
     side: str = "CE"
+    badge: str = ""
+    coin: str = ""
+    title: str = ""
+    subtitle: str = ""
     trade_idx: str = "1/10"
     timestamp_ist: str = ""
     premium_inr: float = 0.0
+    price_inr: float | None = None
     quantity: float = 0.0
     sl_tp_text: str = "-- / --"
     cost_text: str = "--"
     cash_left_inr: float = 0.0
+    pnl_inr: float | None = None
     consensus_summary: str = ""
     contract_label: str = ""
     series: list[float] = field(default_factory=list)
     extra: dict[str, Any] = field(default_factory=dict)
 
+    def __init__(self, **kwargs: Any) -> None:
+        known = {
+            "contract": "BTC-01JAN27-49500-CE",
+            "side": "CE",
+            "badge": "",
+            "coin": "",
+            "title": "",
+            "subtitle": "",
+            "trade_idx": "1/10",
+            "timestamp_ist": "",
+            "premium_inr": 0.0,
+            "price_inr": None,
+            "quantity": 0.0,
+            "sl_tp_text": "-- / --",
+            "cost_text": "--",
+            "cash_left_inr": 0.0,
+            "pnl_inr": None,
+            "consensus_summary": "",
+            "contract_label": "",
+            "series": [],
+        }
+        extra: dict[str, Any] = {}
+        for k, v in kwargs.items():
+            if k in known:
+                known[k] = v
+            else:
+                extra[k] = v
+
+        self.contract = str(known["contract"])
+        self.side = str(known["side"])
+        self.badge = str(known["badge"])
+        self.coin = str(known["coin"])
+        self.title = str(known["title"])
+        self.subtitle = str(known["subtitle"])
+        self.trade_idx = str(known["trade_idx"])
+        self.timestamp_ist = str(known["timestamp_ist"])
+        raw_prem = known["price_inr"] if known["price_inr"] is not None else known["premium_inr"]
+        self.premium_inr = float(raw_prem or 0.0)
+        self.price_inr = float(known["price_inr"]) if known["price_inr"] is not None else None
+        self.quantity = float(known["quantity"] or 0.0)
+        self.sl_tp_text = str(known["sl_tp_text"])
+        self.cost_text = str(known["cost_text"])
+        self.cash_left_inr = float(known["cash_left_inr"] or 0.0)
+        self.pnl_inr = float(known["pnl_inr"]) if known["pnl_inr"] is not None else None
+        self.consensus_summary = str(known["consensus_summary"])
+        self.contract_label = str(known["contract_label"])
+        self.series = [float(x) for x in (known["series"] or [])]
+        self.extra = extra
+
     def to_dict(self) -> dict[str, Any]:
         data = {
             "contract": self.contract,
             "side": self.side,
+            "badge": self.badge,
+            "coin": self.coin,
+            "title": self.title,
+            "subtitle": self.subtitle,
             "trade_idx": self.trade_idx,
             "timestamp_ist": self.timestamp_ist,
             "premium_inr": self.premium_inr,
+            "price_inr": self.price_inr,
             "quantity": self.quantity,
             "sl_tp_text": self.sl_tp_text,
             "cost_text": self.cost_text,
             "cash_left_inr": self.cash_left_inr,
+            "pnl_inr": self.pnl_inr,
             "consensus_summary": self.consensus_summary,
             "contract_label": self.contract_label or self.contract,
             "series": list(self.series),
@@ -197,15 +258,21 @@ def render_card_png(card: CardData | dict[str, Any], out_path: str) -> str:
     is_pe = "PE" in side
     accent = (24, 198, 128) if not is_pe else (238, 86, 108)
     contract = str(data.get("contract", "BTC-01JAN27-49500-CE"))
-    coin = contract.split("-")[0] if "-" in contract else "BTC"
+    coin = str(data.get("coin") or (contract.split("-")[0] if "-" in contract else "BTC")).upper()
     trade_idx = str(data.get("trade_idx", "1/10"))
     ts_ist = str(data.get("timestamp_ist", ""))
     premium_inr = float(data.get("premium_inr", 0.0) or 0.0)
 
     draw.rectangle([0, 0, width, 6], fill=accent)
 
+    badge_label = str(data.get("badge") or f"BUY {side} {trade_idx}")
     draw.rounded_rectangle([32, 24, 178, 62], radius=8, fill=accent)
-    draw.text((48, 33), f"BUY {side} {trade_idx}", fill=(10, 16, 24), font=badge_font)
+    draw.text(
+        (42, 33),
+        _fit_text(draw, badge_label, badge_font, 128),
+        fill=(10, 16, 24),
+        font=badge_font,
+    )
 
     draw.rounded_rectangle([194, 24, 254, 62], radius=19, fill=(38, 72, 118))
     coin_w = _text_width(draw, coin, badge_font)
@@ -216,13 +283,14 @@ def render_card_png(card: CardData | dict[str, Any], out_path: str) -> str:
 
     headline_price = f"INR {premium_inr:,.2f}"
     price_w = _text_width(draw, headline_price, price_font)
-    title_text = _fit_text(draw, f"TAKEN: {contract}", title_font, width - 64 - price_w - 24)
+    title_raw = str(data.get("title") or f"TAKEN: {contract}")
+    title_text = _fit_text(draw, title_raw, title_font, width - 64 - price_w - 24)
     draw.text((32, 82), title_text, fill=(242, 247, 255), font=title_font)
     draw.text((width - 32 - price_w, 82), headline_price, fill=accent, font=price_font)
 
     taken_suffix = f"Taken @ {ts_ist}" if ts_ist else ""
     suffix_w = _text_width(draw, taken_suffix, sub_font)
-    prefix_raw = str(data.get("consensus_summary", f"OPTIONS BUY {side}"))
+    prefix_raw = str(data.get("subtitle") or data.get("consensus_summary") or f"OPTIONS BUY {side}")
     prefix_fitted = _fit_text(
         draw, prefix_raw, sub_font, max(120, width - 64 - suffix_w - 32)
     )
