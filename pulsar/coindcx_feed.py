@@ -21,6 +21,8 @@ class UnderlyingQuote:
     ltp: float = 0.0
     bid: float = 0.0
     ask: float = 0.0
+    oi: float | None = None
+    volume_24h: float = 0.0
     ts_ms: int = 0
 
     @property
@@ -32,10 +34,17 @@ class UnderlyingQuote:
         return self.ts_ms
 
     @property
+    def mid(self) -> float:
+        if self.bid > 0 and self.ask > 0:
+            return (self.bid + self.ask) / 2.0
+        return self.ltp
+
+    @property
     def spread_pct(self) -> float:
-        if self.ltp <= 0 or self.ask <= 0:
+        ref = self.mid if self.mid > 0 else self.ltp
+        if ref <= 0 or self.bid <= 0 or self.ask <= 0:
             return 0.0
-        return max(0.0, (self.ask - self.bid) / self.ltp * 100.0)
+        return max(0.0, (self.ask - self.bid) / ref * 100.0)
 
 
 class CoinDCXFeed:
@@ -55,28 +64,17 @@ class CoinDCXFeed:
         return headers
 
     def _get_markets(self) -> list[dict[str, Any]]:
-        """Fetch market tickers from CoinDCX."""
         headers = self._get_headers()
         try:
-            response = requests.get(
-                f"{self.base_url}/exchange/ticker",
-                headers=headers,
-                timeout=10,
-            )
+            response = requests.get(f"{self.base_url}/exchange/ticker", headers=headers, timeout=10)
             if response.status_code != 200:
-                response = requests.get(
-                    f"{self.base_url}/exchange/tickers",
-                    headers=headers,
-                    timeout=10,
-                )
+                response = requests.get(f"{self.base_url}/exchange/tickers", headers=headers, timeout=10)
             if response.status_code == 200:
                 payload = response.json()
                 if isinstance(payload, list):
                     return payload
-                if isinstance(payload, dict):
-                    markets = payload.get("markets")
-                    if isinstance(markets, list):
-                        return markets
+                if isinstance(payload, dict) and isinstance(payload.get("markets"), list):
+                    return payload["markets"]
         except Exception:
             return []
         return []
@@ -84,15 +82,13 @@ class CoinDCXFeed:
     def fetch_quotes(
         self, coins: list[str], quote: str = "USDT"
     ) -> tuple[dict[str, UnderlyingQuote], float | None]:
-        """Fetch latest quotes from CoinDCX."""
         markets = self._get_markets()
         by_market: dict[str, dict[str, Any]] = {}
         for item in markets:
-            if not isinstance(item, dict):
-                continue
-            market_name = str(item.get("market") or item.get("symbol") or "").upper()
-            if market_name:
-                by_market[market_name] = item
+            if isinstance(item, dict):
+                market_name = str(item.get("market") or item.get("symbol") or "").upper()
+                if market_name:
+                    by_market[market_name] = item
 
         quotes: dict[str, UnderlyingQuote] = {}
         now_ms = int(time.time() * 1000)
@@ -107,6 +103,11 @@ class CoinDCXFeed:
             )
             if market_data:
                 market_symbol = str(market_data.get("symbol") or market_data.get("market") or pair)
+                oi_raw = market_data.get("open_interest") or market_data.get("oi")
+                try:
+                    oi_val = float(oi_raw) if oi_raw is not None else None
+                except (TypeError, ValueError):
+                    oi_val = None
                 quotes[coin_upper] = UnderlyingQuote(
                     symbol=coin_upper,
                     pair=pair,
@@ -114,14 +115,28 @@ class CoinDCXFeed:
                     ltp=float(market_data.get("last_price") or 0.0),
                     bid=float(market_data.get("bid") or 0.0),
                     ask=float(market_data.get("ask") or 0.0),
+                    oi=oi_val,
+                    volume_24h=float(market_data.get("volume") or 0.0),
                     ts_ms=now_ms,
                 )
         return quotes, None
 
+    def fetch_option_chain_snapshot(self, coin: str, spot_usd: float) -> dict[str, Any]:
+        """Safe normalized OI/chain snapshot (CoinDCX public ticker lacks full option Greeks)."""
+        return {
+            "coin": coin.upper(),
+            "spot_usd": float(spot_usd),
+            "source": "synthetic_fallback",
+            "pcr": None,
+            "call_wall_strike": None,
+            "put_wall_strike": None,
+            "oi_regime": "unavailable",
+            "rows": [],
+        }
+
     def fetch_candles(
         self, coin: str, quote: str = "USDT", interval: str = "15m", limit: int = 160
     ) -> list[dict[str, Any]]:
-        """Fetch historical candles from CoinDCX (simulated fallback for paper trading)."""
         candles: list[dict[str, Any]] = []
         base_price = 95800.0 if "BTC" in coin.upper() else 3000.0 if coin.upper() == "ETH" else 30.0
         for i in range(min(limit, 160)):
