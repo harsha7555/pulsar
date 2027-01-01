@@ -82,6 +82,7 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_GROUP_ID: ${{ secrets.TELEGRAM_GROUP_ID }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TELEGRAM_CHANNEL_ID: ${{ secrets.TELEGRAM_CHANNEL_ID }}
           COINDCX_API_KEY: ${{ secrets.COINDCX_API_KEY }}
           COINDCX_API_SECRET: ${{ secrets.COINDCX_API_SECRET }}
           RUN_HOURS: ${{ github.event.inputs.run_hours || '0.5' }}
@@ -123,9 +124,12 @@ jobs:
           TP_PCT = 30.0
 
           token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
-          group_id = os.environ.get("TELEGRAM_GROUP_ID", "").strip()
-          chat_id = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
-          target = group_id or chat_id
+          targets = []
+          for env_name in ("TELEGRAM_CHAT_ID", "TELEGRAM_GROUP_ID", "TELEGRAM_CHANNEL_ID"):
+              val = os.environ.get(env_name, "").strip()
+              if val and val not in targets:
+                  targets.append(val)
+          primary_target = targets[0] if targets else ""
 
           api_key = (os.environ.get("COINDCX_API_KEY") or os.environ.get("COINDCX_KEY") or "").strip()
           api_secret = (os.environ.get("COINDCX_API_SECRET") or os.environ.get("COINDCX_SECRET") or "").strip()
@@ -150,12 +154,10 @@ jobs:
                           setattr(tg, attr, token)
                   if hasattr(tg, "enabled"):
                       setattr(tg, "enabled", True)
-              if target:
-                  for attr in ("channel_id", "group_id"):
-                      if hasattr(tg, attr):
-                          setattr(tg, attr, target)
-                  if hasattr(tg, "chat_id") and not getattr(tg, "chat_id", None):
-                      setattr(tg, "chat_id", target)
+              if primary_target:
+                  for attr in ("chat_id", "group_id", "channel_id"):
+                      if hasattr(tg, attr) and not getattr(tg, attr, None):
+                          setattr(tg, attr, primary_target)
 
           for obj in (cfg, getattr(cfg, "coindcx", None), getattr(cfg, "exchange", None)):
               if obj is None:
@@ -218,11 +220,12 @@ jobs:
                       "summary": str(summary),
                   }
                   self.positions[sym] = pos
-                  print(
+                  msg = (
                       f"[OPEN] {sym} ({side}) @ spot={float(spot_ltp):.2f} | alloc=INR {alloc:,.2f} "
-                      f"| SL=-{SL_PCT:.0f}% TP=+{TP_PCT:.0f}%",
-                      flush=True,
+                      f"| cash=INR {self.cash_balance:,.2f} | SL=-{SL_PCT:.0f}% TP=+{TP_PCT:.0f}%"
                   )
+                  print(msg, flush=True)
+                  send_telegram_text(token, targets, msg)
                   return pos
 
               def estimate_mark_inr(self, pos: dict, spot_ltp: float) -> float:
@@ -256,11 +259,12 @@ jobs:
                   self.realized_pnl_inr = round(self.realized_pnl_inr + pnl, 2)
                   rec = {"contract": key, "reason": reason, "pnl": pnl}
                   self.closed_trades.append(rec)
-                  print(
+                  msg = (
                       f"[CLOSE] {key} | {reason} | exit=INR {exit_val:,.2f} | PnL=INR {pnl:+,.2f} "
-                      f"| cash=INR {self.cash_balance:,.2f}",
-                      flush=True,
+                      f"| cash=INR {self.cash_balance:,.2f}"
                   )
+                  print(msg, flush=True)
+                  send_telegram_text(token, targets, msg)
                   return rec
 
           init_cap = float(getattr(getattr(cfg, "pulsar", None), "initial_capital_inr", 100000.0) or 100000.0)
@@ -325,7 +329,7 @@ jobs:
               f"alpha={type(orch.alpha_suite).__name__ if orch.alpha_suite else 'None'} "
               f"pulsar={type(orch.pulsar).__name__ if orch.pulsar else 'None'} "
               f"exec={type(orch.exec_bot).__name__}({exec_source}) "
-              f"SL={SL_PCT:.0f}% TP={TP_PCT:.0f}%",
+              f"SL={SL_PCT:.0f}% TP={TP_PCT:.0f}% targets={len(targets)}",
               flush=True,
           )
 
@@ -418,6 +422,8 @@ jobs:
                   if hasattr(orch, "gate_telemetry"):
                       orch.gate_telemetry.record("no_chain", "empty_candles")
                   return True
+              before_count = int(getattr(exec_bot, "trades_taken", 0) or 0) if exec_bot is not None else 0
+              before_open = set(normalize_positions_by_contract(exec_bot).keys()) if exec_bot is not None else set()
               for name in ("step_once", "run_once", "tick", "cycle"):
                   fn = getattr(orch, name, None)
                   if callable(fn):
@@ -425,13 +431,20 @@ jobs:
                           fn(interval=timeframe)
                       except TypeError:
                           fn()
+                      after_count = int(getattr(exec_bot, "trades_taken", 0) or 0) if exec_bot is not None else 0
+                      after_open = set(normalize_positions_by_contract(exec_bot).keys()) if exec_bot is not None else set()
+                      if exec_bot is not None and not isinstance(exec_bot, _FallbackPaperExecBot):
+                          for sym in sorted(after_open - before_open):
+                              send_telegram_text(token, targets, f"[OPEN] {sym} | session={session_id}")
+                          if after_count > before_count and not (after_open - before_open):
+                              send_telegram_text(token, targets, f"[OPEN] trade #{after_count} | session={session_id}")
                       return True
               orch.run()
               return False
 
           send_telegram_text(
               token,
-              target,
+              targets,
               f"Pulsar FRESH {effective_hours}h (req {requested_hours}h, {timeframe}, SL {SL_PCT:.0f}% / TP {TP_PCT:.0f}%) started — {session_id}",
           )
 
@@ -470,12 +483,12 @@ jobs:
           if gate_line:
               caption = f"{caption}\n{gate_line}"
 
-          sent_photo = send_telegram_photo(token, target, eod_png_path, caption=caption)
+          sent_photo = send_telegram_photo(token, targets, eod_png_path, caption=caption)
           if not sent_photo:
               expiry_lines = format_positions_with_expiry(summary["open_positions"])
               send_telegram_text(
                   token,
-                  target,
+                  targets,
                   caption + ("\nOpen: " + ", ".join(expiry_lines) if expiry_lines else "\nOpen: none"),
               )
           EOF
