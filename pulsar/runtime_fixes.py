@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import re
+import textwrap
 import time
 from datetime import datetime, timezone
 from typing import Any
@@ -34,14 +35,7 @@ def _trade_field(trade: Any, *names: str, default: Any = None) -> Any:
 
 
 def _trade_pnl(trade: Any) -> float:
-    raw = _trade_field(
-        trade,
-        "net_pnl_inr",
-        "realized_pnl_inr",
-        "pnl_inr",
-        "pnl",
-        default=0.0,
-    )
+    raw = _trade_field(trade, "net_pnl_inr", "realized_pnl_inr", "pnl_inr", "pnl", default=0.0)
     try:
         return float(raw or 0.0)
     except (TypeError, ValueError):
@@ -99,18 +93,12 @@ def parse_contract_expiry(contract: Any, now_utc: datetime | None = None) -> dic
     match = EXPIRY_RE.search(symbol)
     if not match:
         return {"expiry_code": "N/A", "expiry_iso": "N/A", "hours_left": None, "dte": None}
-
     code = match.group(1)
     try:
         exp_dt = datetime.strptime(code, "%d%b%y").replace(hour=17, minute=30, second=0, tzinfo=timezone.utc)
         delta_hours = round((exp_dt - now).total_seconds() / 3600.0, 1)
         dte = max(0, (exp_dt.date() - now.date()).days)
-        return {
-            "expiry_code": code,
-            "expiry_iso": exp_dt.strftime("%Y-%m-%d"),
-            "hours_left": delta_hours,
-            "dte": dte,
-        }
+        return {"expiry_code": code, "expiry_iso": exp_dt.strftime("%Y-%m-%d"), "hours_left": delta_hours, "dte": dte}
     except ValueError:
         return {"expiry_code": code, "expiry_iso": code, "hours_left": None, "dte": None}
 
@@ -185,7 +173,6 @@ def normalize_positions_by_contract(exec_bot: Any) -> dict[str, Any]:
     positions = getattr(exec_bot, "positions", None)
     if not isinstance(positions, dict):
         return {}
-
     rebuilt: dict[str, Any] = {}
     for key, pos in positions.items():
         symbol = extract_contract_symbol(pos) or extract_contract_symbol(key)
@@ -193,7 +180,6 @@ def normalize_positions_by_contract(exec_bot: Any) -> dict[str, Any]:
             pos.setdefault("contract", symbol)
             pos.setdefault("expiry", parse_contract_expiry(symbol))
         rebuilt[symbol] = pos
-
     exec_bot.positions = rebuilt
     return rebuilt
 
@@ -234,7 +220,6 @@ def auto_close_open_positions(
     exec_bot = getattr(orch, "exec_bot", None)
     if exec_bot is None:
         return []
-
     positions = normalize_positions_by_contract(exec_bot)
     if not positions:
         return []
@@ -253,7 +238,6 @@ def auto_close_open_positions(
         getattr(getattr(getattr(orch, "cfg", None), "pulsar", None), "initial_capital_inr", 100000.0)
         or 100000.0
     )
-
     cash = _read_cash(exec_bot, fallback_initial=initial_cap)
     realized_pnl = 0.0
 
@@ -261,7 +245,6 @@ def auto_close_open_positions(
         symbol = extract_contract_symbol(contract)
         coin = symbol.split("-")[0].upper() if "-" in symbol else symbol.upper()
         spot_ltp = _extract_spot_ltp(latest_quotes, coin)
-
         entry_prem = float(
             (pos.get("entry_premium_inr") or pos.get("premium") or 0.0)
             if isinstance(pos, dict)
@@ -283,28 +266,18 @@ def auto_close_open_positions(
             else (getattr(pos, "quantity", 1.0) or getattr(pos, "lots", 1.0) or 1.0)
         )
 
-        if has_premium_fn and spot_ltp is not None:
-            try:
-                mark_prem = float(exec_bot.current_premium_inr(pos, spot_ltp, usd_inr_rate))
-            except Exception:
-                mark_prem = entry_prem
-        else:
-            mark_prem = entry_prem
+        mark_prem = float(exec_bot.current_premium_inr(pos, spot_ltp, usd_inr_rate)) if (has_premium_fn and spot_ltp is not None) else entry_prem
 
         if has_close_fn:
             try:
                 exec_bot.close_position(symbol, mark_prem, reason, latest_candles.get(coin, ()))
-                if symbol not in positions and not any(
-                    extract_contract_symbol(t) == symbol for t in closed_log
-                ):
+                if symbol not in positions and not any(extract_contract_symbol(t) == symbol for t in closed_log):
                     closed_records.append({"contract": symbol, "reason": reason})
                 continue
             except Exception:
                 try:
                     exec_bot.close_position(coin, mark_prem, reason, latest_candles.get(coin, ()))
-                    if symbol not in positions and not any(
-                        extract_contract_symbol(t) == symbol for t in closed_log
-                    ):
+                    if symbol not in positions and not any(extract_contract_symbol(t) == symbol for t in closed_log):
                         closed_records.append({"contract": symbol, "reason": reason})
                     continue
                 except Exception as exc:
@@ -341,28 +314,12 @@ def summarize_session(orch: Any, session_id: str, extra_notes: list[str] | None 
     pnls = [_trade_pnl(t) for t in closed_trades]
     wins = sum(1 for p in pnls if p > 0)
     losses = sum(1 for p in pnls if p < 0)
-
     realized_attr = getattr(exec_bot, "realized_pnl_inr", None) if exec_bot is not None else None
-    if isinstance(realized_attr, (int, float)) and float(realized_attr) != 0.0:
-        net_pnl = round(float(realized_attr), 2)
-    else:
-        net_pnl = round(sum(pnls), 2)
-
-    initial_cap = float(
-        getattr(getattr(getattr(orch, "cfg", None), "pulsar", None), "initial_capital_inr", 100000.0)
-        or 100000.0
-    )
+    net_pnl = round(float(realized_attr), 2) if (isinstance(realized_attr, (int, float)) and float(realized_attr) != 0.0) else round(sum(pnls), 2)
+    initial_cap = float(getattr(getattr(getattr(orch, "cfg", None), "pulsar", None), "initial_capital_inr", 100000.0) or 100000.0)
     cash_left = _read_cash(exec_bot, fallback_initial=initial_cap) if exec_bot is not None else initial_cap
-    trades_taken = (
-        int(getattr(exec_bot, "trades_taken", len(closed_trades) + len(positions)) or 0)
-        if exec_bot
-        else 0
-    )
-
-    notes = list(extra_notes or [])
-    if not notes:
-        notes.append("Session completed with live CoinDCX candle polling and EOD square-off check.")
-
+    trades_taken = int(getattr(exec_bot, "trades_taken", len(closed_trades) + len(positions)) or 0) if exec_bot else 0
+    notes = list(extra_notes or []) or ["Session completed with live CoinDCX candle polling and EOD square-off check."]
     return {
         "session_id": session_id,
         "generated_utc": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
@@ -378,20 +335,19 @@ def summarize_session(orch: Any, session_id: str, extra_notes: list[str] | None 
 
 
 def render_eod_png(summary: dict[str, Any], out_path: str) -> str:
-    width, height = 1240, 740
+    width, height = 1240, 760
     img = Image.new("RGB", (width, height), color=(15, 20, 30))
     draw = ImageDraw.Draw(img)
     title_font = _load_font(24)
     label_font = _load_font(17)
     value_font = _load_font(26)
-    body_font = _load_font(17)
+    body_font = _load_font(16)
 
     draw.rectangle([24, 24, width - 24, 98], fill=(24, 34, 52), outline=(64, 156, 255), width=2)
     draw.text((44, 48), f"PULSAR EOD — {summary['session_id']}", fill=(240, 246, 255), font=title_font)
     ts_text = str(summary["generated_utc"])
     ts_bbox = draw.textbbox((0, 0), ts_text, font=label_font)
-    ts_w = ts_bbox[2] - ts_bbox[0]
-    draw.text((width - 44 - ts_w, 52), ts_text, fill=(150, 175, 205), font=label_font)
+    draw.text((width - 44 - (ts_bbox[2] - ts_bbox[0]), 52), ts_text, fill=(150, 175, 205), font=label_font)
 
     metrics = [
         ("TRADES TAKEN", str(summary["trades_taken"])),
@@ -410,26 +366,27 @@ def render_eod_png(summary: dict[str, Any], out_path: str) -> str:
             color = (255, 105, 105)
         draw.text((x0 + 18, 178), val, fill=color, font=value_font)
 
-    draw.rectangle([24, 256, width - 24, 524], fill=(20, 27, 40), outline=(52, 70, 98), width=1)
+    draw.rectangle([24, 256, width - 24, 514], fill=(20, 27, 40), outline=(52, 70, 98), width=1)
     draw.text((44, 274), "CLOSED & AUTO-SQUARED-OFF CONTRACTS", fill=(130, 195, 255), font=label_font)
     y = 312
     for trade in summary["closed_trades"][-7:]:
         raw_contract = _trade_field(trade, "contract_symbol", "contract", "symbol", default="UNKNOWN")
         reason = _trade_field(trade, "exit_reason", "reason", "status", default="CLOSED")
         pnl = _trade_pnl(trade)
-        tag = format_expiry_tag(raw_contract)
-        line = f"• {tag}  |  {reason}  |  PnL: INR {pnl:+,.2f}"
-        draw.text((44, y), line, fill=(225, 232, 242), font=body_font)
-        y += 29
+        draw.text((44, y), f"• {format_expiry_tag(raw_contract)}  |  {reason}  |  PnL: INR {pnl:+,.2f}", fill=(225, 232, 242), font=body_font)
+        y += 28
     if not summary["closed_trades"]:
         draw.text((44, 312), "• No trades closed during this session.", fill=(165, 178, 196), font=body_font)
 
-    draw.rectangle([24, 548, width - 24, height - 24], fill=(20, 27, 40), outline=(52, 70, 98), width=1)
-    draw.text((44, 566), "WHAT HAPPENED", fill=(255, 200, 90), font=label_font)
-    y = 602
+    draw.rectangle([24, 538, width - 24, height - 24], fill=(20, 27, 40), outline=(52, 70, 98), width=1)
+    draw.text((44, 556), "WHAT HAPPENED", fill=(255, 200, 90), font=label_font)
+    y = 590
     for note in summary["notes"][-3:]:
-        draw.text((44, y), f"• {note}", fill=(215, 224, 236), font=body_font)
-        y += 30
+        for wrapped in textwrap.wrap(f"• {note}", width=118)[:2]:
+            if y > height - 46:
+                break
+            draw.text((44, y), wrapped, fill=(215, 224, 236), font=body_font)
+            y += 24
 
     os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
     img.save(out_path, format="PNG")
@@ -440,11 +397,7 @@ def send_telegram_text(token: str, chat_id: str, text: str) -> bool:
     if not token or not chat_id:
         return False
     try:
-        resp = requests.post(
-            f"https://api.telegram.org/bot{token}/sendMessage",
-            json={"chat_id": chat_id, "text": text},
-            timeout=15,
-        )
+        resp = requests.post(f"https://api.telegram.org/bot{token}/sendMessage", json={"chat_id": chat_id, "text": text}, timeout=15)
         print(f"[TELEGRAM] TEXT HTTP {resp.status_code}", flush=True)
         return resp.ok
     except Exception as exc:
