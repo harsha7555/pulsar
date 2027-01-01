@@ -43,9 +43,29 @@ class CardData:
 
 
 class TradeChartOverlay:
-    def __init__(self, series: Sequence[float] | None = None, side: str = "CE") -> None:
-        self.series: list[float] = [float(x) for x in (series or [])]
+    def __init__(
+        self,
+        series: Sequence[float] | None = None,
+        side: str = "CE",
+        entry_price: float | None = None,
+        sl_price: float | None = None,
+        tp_price: float | None = None,
+        candles: Sequence[dict[str, Any]] | None = None,
+        **kwargs: Any,
+    ) -> None:
+        extracted: list[float] = [float(x) for x in (series or [])]
+        if not extracted and candles:
+            for row in candles:
+                if isinstance(row, dict):
+                    val = row.get("close", row.get("c"))
+                    if val is not None:
+                        extracted.append(float(val))
+        self.series: list[float] = extracted
         self.side: str = str(side or "CE").upper()
+        self.entry_price: float | None = float(entry_price) if entry_price is not None else None
+        self.sl_price: float | None = float(sl_price) if sl_price is not None else None
+        self.tp_price: float | None = float(tp_price) if tp_price is not None else None
+        self.extra: dict[str, Any] = kwargs
 
     def draw(
         self,
@@ -67,19 +87,24 @@ class TradeChartOverlay:
             width=1,
         )
 
-        if len(self.series) < 2:
+        vals = list(self.series)
+        if self.entry_price is not None:
+            vals.append(self.entry_price)
+        if len(vals) < 2:
             return
 
-        lo, hi = min(self.series), max(self.series)
+        lo, hi = min(vals), max(vals)
         span = (hi - lo) or 1.0
         pts = []
-        for i, val in enumerate(self.series):
-            px = plot_x0 + (i / (len(self.series) - 1)) * (plot_x1 - plot_x0)
-            py = plot_y1 - ((val - lo) / span) * (plot_y1 - plot_y0)
+        line_series = self.series if len(self.series) >= 2 else vals
+        for i, val in enumerate(line_series):
+            px = plot_x0 + (i / (len(line_series) - 1)) * (plot_x1 - plot_x0)
+            py = plot_y1 - ((float(val) - lo) / span) * (plot_y1 - plot_y0)
             pts.append((px, py))
         draw.line(pts, fill=accent, width=3)
 
-        last_y = pts[-1][1]
+        last_val = self.entry_price if self.entry_price is not None else float(line_series[-1])
+        last_y = plot_y1 - ((last_val - lo) / span) * (plot_y1 - plot_y0)
         badge_box = [
             plot_x1 + 10,
             max(plot_y0, last_y - 16),
@@ -89,7 +114,7 @@ class TradeChartOverlay:
         draw.rounded_rectangle(badge_box, radius=5, fill=(32, 134, 176))
         badge_text = _fit_text(
             draw,
-            f"BUY {self.side} {self.series[-1]:.2f}",
+            f"BUY {self.side} {last_val:.2f}",
             axis_font,
             badge_box[2] - badge_box[0] - 14,
         )
@@ -240,7 +265,11 @@ def render_card_png(card: CardData | dict[str, Any], out_path: str) -> str:
             font=val_font,
         )
 
-    overlay = TradeChartOverlay(series=list(data.get("series") or []), side=side)
+    overlay = TradeChartOverlay(
+        series=list(data.get("series") or []),
+        side=side,
+        entry_price=data.get("entry_price"),
+    )
     overlay.draw(draw, (32, 434, width - 32, 672), accent, axis_font)
 
     footer = "Pulsar Multi-Bot Options Terminal | CoinDCX CE/PE | IST (UTC+05:30)"
