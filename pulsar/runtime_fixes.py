@@ -378,17 +378,20 @@ def summarize_session(orch: Any, session_id: str, extra_notes: list[str] | None 
 
 
 def render_eod_png(summary: dict[str, Any], out_path: str) -> str:
-    width, height = 1080, 720
+    width, height = 1240, 740
     img = Image.new("RGB", (width, height), color=(15, 20, 30))
     draw = ImageDraw.Draw(img)
-    title_font = _load_font(28)
-    label_font = _load_font(18)
+    title_font = _load_font(24)
+    label_font = _load_font(17)
     value_font = _load_font(26)
-    body_font = _load_font(20)
+    body_font = _load_font(17)
 
     draw.rectangle([24, 24, width - 24, 98], fill=(24, 34, 52), outline=(64, 156, 255), width=2)
-    draw.text((44, 46), f"PULSAR EOD — {summary['session_id']}", fill=(240, 246, 255), font=title_font)
-    draw.text((770, 52), summary["generated_utc"], fill=(150, 175, 205), font=label_font)
+    draw.text((44, 48), f"PULSAR EOD — {summary['session_id']}", fill=(240, 246, 255), font=title_font)
+    ts_text = str(summary["generated_utc"])
+    ts_bbox = draw.textbbox((0, 0), ts_text, font=label_font)
+    ts_w = ts_bbox[2] - ts_bbox[0]
+    draw.text((width - 44 - ts_w, 52), ts_text, fill=(150, 175, 205), font=label_font)
 
     metrics = [
         ("TRADES TAKEN", str(summary["trades_taken"])),
@@ -396,35 +399,36 @@ def render_eod_png(summary: dict[str, Any], out_path: str) -> str:
         ("NET PNL", f"INR {summary['net_pnl']:+,.2f}"),
         ("CASH LEFT", f"INR {summary['cash_left']:,.2f}"),
     ]
-    box_w = 236
+    gap = 24
+    box_w = (width - 48 - gap * 3) // 4
     for idx, (label, val) in enumerate(metrics):
-        x0 = 24 + idx * (box_w + 28)
+        x0 = 24 + idx * (box_w + gap)
         draw.rectangle([x0, 122, x0 + box_w, 232], fill=(22, 30, 45), outline=(52, 70, 98), width=1)
-        draw.text((x0 + 16, 138), label, fill=(140, 165, 195), font=label_font)
+        draw.text((x0 + 18, 138), label, fill=(140, 165, 195), font=label_font)
         color = (72, 220, 145) if "NET PNL" in label and summary["net_pnl"] >= 0 else (245, 248, 252)
         if "NET PNL" in label and summary["net_pnl"] < 0:
             color = (255, 105, 105)
-        draw.text((x0 + 16, 178), val, fill=color, font=value_font)
+        draw.text((x0 + 18, 178), val, fill=color, font=value_font)
 
-    draw.rectangle([24, 256, width - 24, 514], fill=(20, 27, 40), outline=(52, 70, 98), width=1)
+    draw.rectangle([24, 256, width - 24, 524], fill=(20, 27, 40), outline=(52, 70, 98), width=1)
     draw.text((44, 274), "CLOSED & AUTO-SQUARED-OFF CONTRACTS", fill=(130, 195, 255), font=label_font)
-    y = 310
+    y = 312
     for trade in summary["closed_trades"][-7:]:
         raw_contract = _trade_field(trade, "contract_symbol", "contract", "symbol", default="UNKNOWN")
         reason = _trade_field(trade, "exit_reason", "reason", "status", default="CLOSED")
         pnl = _trade_pnl(trade)
         tag = format_expiry_tag(raw_contract)
         line = f"• {tag}  |  {reason}  |  PnL: INR {pnl:+,.2f}"
-        draw.text((44, y), line[:96], fill=(225, 232, 242), font=body_font)
-        y += 28
+        draw.text((44, y), line, fill=(225, 232, 242), font=body_font)
+        y += 29
     if not summary["closed_trades"]:
-        draw.text((44, 310), "• No trades closed during this session.", fill=(165, 178, 196), font=body_font)
+        draw.text((44, 312), "• No trades closed during this session.", fill=(165, 178, 196), font=body_font)
 
-    draw.rectangle([24, 538, width - 24, height - 24], fill=(20, 27, 40), outline=(52, 70, 98), width=1)
-    draw.text((44, 556), "WHAT HAPPENED", fill=(255, 200, 90), font=label_font)
-    y = 592
+    draw.rectangle([24, 548, width - 24, height - 24], fill=(20, 27, 40), outline=(52, 70, 98), width=1)
+    draw.text((44, 566), "WHAT HAPPENED", fill=(255, 200, 90), font=label_font)
+    y = 602
     for note in summary["notes"][-3:]:
-        draw.text((44, y), f"• {note}"[:96], fill=(215, 224, 236), font=body_font)
+        draw.text((44, y), f"• {note}", fill=(215, 224, 236), font=body_font)
         y += 30
 
     os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
