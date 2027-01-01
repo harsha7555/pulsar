@@ -11,7 +11,6 @@ from pulsar.runtime_fixes import (
     auto_close_open_positions,
     extract_contract_symbol,
     fetch_live_candles_with_retry,
-    format_expiry_tag,
     normalize_positions_by_contract,
     render_eod_png,
     sanitize_timestamp_ms,
@@ -57,7 +56,8 @@ class PulsarOrchestrator:
         self.extra_deps = kwargs
 
         pulsar_cfg = getattr(cfg, "pulsar", cfg)
-        self.chain = kwargs.get("chain") or ChainBot(pulsar_cfg)
+        strike_mode = str(getattr(pulsar_cfg, "strike_mode", "ATM") or "ATM")
+        self.chain = kwargs.get("chain") or ChainBot(strike_mode=strike_mode)
         self.mode: str = str(getattr(pulsar_cfg, "execution_mode", "AUTO") or "AUTO").upper()
         self.max_trades_per_session: int = int(
             getattr(pulsar_cfg, "max_trades_per_session", 10) or 10
@@ -67,9 +67,12 @@ class PulsarOrchestrator:
         self.last_candle_ts: dict[str, int] = {}
         self.latest_quotes: dict[str, Any] = {}
         self.latest_candles: dict[str, list[dict[str, Any]]] = {}
+        self.latest_oi_charts: dict[str, dict[str, Any]] = {}
         self.pending_confirmations: dict[str, dict[str, Any]] = {}
         self.usd_inr_rate: float = float(
-            getattr(pulsar_cfg, "usd_inr_rate", 85.0) or 85.0
+            getattr(getattr(cfg, "universe", None), "usd_inr_rate", None)
+            or getattr(pulsar_cfg, "usd_inr_rate", 85.0)
+            or 85.0
         )
         self.session_id: str = f"PULSAR-{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}"
         self.entered_contracts_this_cycle: set[str] = set()
@@ -303,6 +306,19 @@ class PulsarOrchestrator:
                         pass
         return fetch_live_candles_with_retry(coin_u, interval=interval, limit=50)
 
+    def _refresh_oi_snapshot(self, coin_u: str, spot_ltp: float) -> None:
+        if self.feed is not None and callable(getattr(self.feed, "fetch_option_chain_snapshot", None)):
+            try:
+                self.latest_oi_charts[coin_u] = self.feed.fetch_option_chain_snapshot(coin_u, spot_ltp)
+                return
+            except Exception:
+                pass
+        self.latest_oi_charts[coin_u] = {
+            "coin": coin_u,
+            "spot_usd": spot_ltp,
+            "oi_regime": "unavailable",
+        }
+
     def step_once(self, interval: str = "1m") -> None:
         cycle_seen: set[str] = set()
         self.entered_contracts_this_cycle = set()
@@ -343,6 +359,7 @@ class PulsarOrchestrator:
                 self.gate_telemetry.record("zero_spot", f"zero_spot:{coin_u}")
                 continue
             self.latest_quotes[coin_u] = spot_ltp
+            self._refresh_oi_snapshot(coin_u, spot_ltp)
 
             if self.scout_bot is not None and callable(getattr(self.scout_bot, "scan", None)):
                 report = self.scout_bot.scan(coin_u, candles, spot_ltp)
@@ -404,7 +421,7 @@ class PulsarOrchestrator:
 
     def run_until_deadline(
         self,
-        hours: float = 2.0,
+        hours: float = 0.5,
         interval: str = "5m",
         poll_seconds: int = 30,
         telegram_token: str = "",
