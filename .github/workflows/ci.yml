@@ -190,6 +190,20 @@ jobs:
                               break
               return None
 
+          def _send_event_png(tag: str, caption: str, orch_obj, session_tag: str, notes: list[str]) -> None:
+              if not token or not targets:
+                  return
+              try:
+                  snap = summarize_session(orch_obj, session_id=session_tag, extra_notes=notes)
+                  os.makedirs("data/reports", exist_ok=True)
+                  png_path = os.path.join("data", "reports", f"{session_tag}_{tag.lower()}_{int(time.time())}.png")
+                  render_eod_png(snap, png_path)
+                  if not send_telegram_photo(token, targets, png_path, caption=caption):
+                      send_telegram_text(token, targets, caption)
+              except Exception as exc:
+                  print(f"[TELEGRAM] {tag} PNG ERROR -> {exc}", flush=True)
+                  send_telegram_text(token, targets, caption)
+
           class _FallbackPaperExecBot:
               def __init__(self, initial_capital_inr: float = 100000.0) -> None:
                   self.cash_balance = float(initial_capital_inr)
@@ -197,6 +211,8 @@ jobs:
                   self.trades_taken = 0
                   self.positions = {}
                   self.closed_trades = []
+                  self.orch_ref = None
+                  self.session_tag = "PULSAR"
 
               def open_position(self, contract, spot_ltp, summary="", candles=(), allocation_inr=10000.0):
                   sym = getattr(contract, "contract_symbol", None) or str(contract)
@@ -225,7 +241,10 @@ jobs:
                       f"| cash=INR {self.cash_balance:,.2f} | SL=-{SL_PCT:.0f}% TP=+{TP_PCT:.0f}%"
                   )
                   print(msg, flush=True)
-                  send_telegram_text(token, targets, msg)
+                  if self.orch_ref is not None:
+                      _send_event_png("OPEN", msg, self.orch_ref, self.session_tag, [msg])
+                  else:
+                      send_telegram_text(token, targets, msg)
                   return pos
 
               def estimate_mark_inr(self, pos: dict, spot_ltp: float) -> float:
@@ -264,7 +283,10 @@ jobs:
                       f"| cash=INR {self.cash_balance:,.2f}"
                   )
                   print(msg, flush=True)
-                  send_telegram_text(token, targets, msg)
+                  if self.orch_ref is not None:
+                      _send_event_png("CLOSE", msg, self.orch_ref, self.session_tag, [msg])
+                  else:
+                      send_telegram_text(token, targets, msg)
                   return rec
 
           init_cap = float(getattr(getattr(cfg, "pulsar", None), "initial_capital_inr", 100000.0) or 100000.0)
@@ -324,6 +346,11 @@ jobs:
           if pulsar_bot is not None and getattr(orch, "pulsar", None) is None:
               orch.pulsar = pulsar_bot
 
+          session_id = getattr(orch, "session_id", f"PULSAR-{int(time.time())}")
+          if isinstance(orch.exec_bot, _FallbackPaperExecBot):
+              orch.exec_bot.orch_ref = orch
+              orch.exec_bot.session_tag = session_id
+
           print(
               f"[PIPELINE-WIRING] scout={type(orch.scout_bot).__name__ if orch.scout_bot else 'None'} "
               f"alpha={type(orch.alpha_suite).__name__ if orch.alpha_suite else 'None'} "
@@ -349,7 +376,6 @@ jobs:
           effective_hours = min(requested_hours, 5.75)
           loop_seconds = effective_hours * 3600.0
           poll_seconds = max(5, int(os.environ.get("POLL_SECONDS", "60") or "60"))
-          session_id = getattr(orch, "session_id", f"PULSAR-{int(time.time())}")
           deadline = time.monotonic() + loop_seconds
           session_notes = [
               f"Window: requested {requested_hours}h, running {effective_hours}h on {timeframe} (SL={SL_PCT:.0f}%, TP={TP_PCT:.0f}%)."
@@ -435,9 +461,11 @@ jobs:
                       after_open = set(normalize_positions_by_contract(exec_bot).keys()) if exec_bot is not None else set()
                       if exec_bot is not None and not isinstance(exec_bot, _FallbackPaperExecBot):
                           for sym in sorted(after_open - before_open):
-                              send_telegram_text(token, targets, f"[OPEN] {sym} | session={session_id}")
+                              msg = f"[OPEN] {sym} | session={session_id}"
+                              _send_event_png("OPEN", msg, orch, session_id, [msg])
                           if after_count > before_count and not (after_open - before_open):
-                              send_telegram_text(token, targets, f"[OPEN] trade #{after_count} | session={session_id}")
+                              msg = f"[OPEN] trade #{after_count} | session={session_id}"
+                              _send_event_png("OPEN", msg, orch, session_id, [msg])
                       return True
               orch.run()
               return False
