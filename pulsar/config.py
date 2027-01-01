@@ -21,6 +21,10 @@ class UniverseConfig:
     poll_interval_sec: int = 5
     candle_lookback: int = 160
     usd_inr_rate: float = 85.5
+    max_spread_pct: float = 3.5
+    min_oi_contracts: float = 0.0
+    enable_greeks_on_candidate: bool = True
+    max_spot_beta_exposure_pct: float = 150.0
 
 
 @dataclass
@@ -58,10 +62,8 @@ class DecisionConfig:
         confidence: float,
         consensus_votes: int = 1,
     ) -> float:
-        """Compute per-trade allocation scaled by Pulsar confidence, capped at 50% of available capital."""
         if available_capital_inr <= 0:
             return 0.0
-
         hard_cap = available_capital_inr * (self.max_allocation_pct_per_trade / 100.0)
         if not self.dynamic_allocation_enabled:
             return round(min(self.allocation_per_trade_inr, hard_cap), 2)
@@ -69,15 +71,13 @@ class DecisionConfig:
         floor_conf = float(self.min_confidence)
         ceil_conf = float(max(self.single_bot_override_confidence, self.min_confidence + 1))
         ratio = max(0.0, min(1.0, (confidence - floor_conf) / (ceil_conf - floor_conf)))
-
         if consensus_votes > self.min_consensus_votes:
             ratio = min(1.0, ratio + 0.15)
 
         alloc_pct = self.min_allocation_pct_per_trade + ratio * (
             self.max_allocation_pct_per_trade - self.min_allocation_pct_per_trade
         )
-        allocated = available_capital_inr * (alloc_pct / 100.0)
-        return round(min(allocated, hard_cap), 2)
+        return round(min(available_capital_inr * (alloc_pct / 100.0), hard_cap), 2)
 
 
 @dataclass
@@ -138,7 +138,6 @@ class PulsarConfig:
 
     @classmethod
     def load(cls, config_path: str | Path | None = None) -> "PulsarConfig":
-        """Load defaults, overlay JSON config if present, then optional OS env overrides."""
         cfg = cls()
         if config_path and Path(config_path).exists():
             raw = json.loads(Path(config_path).read_text(encoding="utf-8"))
