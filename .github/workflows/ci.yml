@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       run_hours:
-        description: "Session duration in hours (min 1, max 6; capped at 5.75h for EOD exit)"
+        description: "Session duration in hours (0.5 for 30m test, min 0.5, max 6; capped at 5.75h for EOD exit)"
         required: true
-        default: "2"
+        default: "0.5"
       timeframe:
         description: "Candle timeframe: 1m, 5m, or 15m"
         required: false
@@ -76,7 +76,7 @@ jobs:
       - name: Clear any stale local state before fresh session
         run: rm -rf data pulsar/data
 
-      - name: Run Pulsar paper trading bot (window-bound 1h-6h)
+      - name: Run Pulsar paper trading bot (window-bound 0.5h-6h)
         env:
           PYTHONUNBUFFERED: "1"
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
@@ -84,7 +84,7 @@ jobs:
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           COINDCX_API_KEY: ${{ secrets.COINDCX_API_KEY }}
           COINDCX_API_SECRET: ${{ secrets.COINDCX_API_SECRET }}
-          RUN_HOURS: ${{ github.event.inputs.run_hours || '2' }}
+          RUN_HOURS: ${{ github.event.inputs.run_hours || '0.5' }}
           TIMEFRAME: ${{ github.event.inputs.timeframe || '1m' }}
           POLL_SECONDS: ${{ github.event.inputs.poll_seconds || '60' }}
         run: |
@@ -178,7 +178,7 @@ jobs:
                   if hasattr(exec_bot, attr):
                       setattr(exec_bot, attr, init_cap)
 
-          requested_hours = max(1.0, min(6.0, float(os.environ.get("RUN_HOURS", "2") or "2")))
+          requested_hours = max(0.5, min(6.0, float(os.environ.get("RUN_HOURS", "0.5") or "0.5")))
           effective_hours = min(requested_hours, 5.75)
           loop_seconds = effective_hours * 3600.0
           poll_seconds = max(5, int(os.environ.get("POLL_SECONDS", "60") or "60"))
@@ -218,11 +218,16 @@ jobs:
                   normalize_positions_by_contract(exec_bot)
               if not fetched:
                   print("[LIVE-FEED] Empty cycle; keeping SL/TP watch", flush=True)
+                  if hasattr(orch, "gate_telemetry"):
+                      orch.gate_telemetry.record("no_chain", "empty_candles")
                   return True
               for name in ("step_once", "run_once", "tick", "cycle"):
                   fn = getattr(orch, name, None)
                   if callable(fn):
-                      fn()
+                      try:
+                          fn(interval=timeframe)
+                      except TypeError:
+                          fn()
                       return True
               orch.run()
               return False
@@ -246,6 +251,16 @@ jobs:
           if closed_at_eod:
               session_notes.append(f"Closed {len(closed_at_eod)} open leg(s) at {effective_hours}h window close.")
 
+          gate_line = getattr(orch, "last_gate_summary", "") or ""
+          if not gate_line and hasattr(orch, "gate_telemetry") and hasattr(orch.gate_telemetry, "summary_line"):
+              try:
+                  gate_line = orch.gate_telemetry.summary_line(session_id)
+              except TypeError:
+                  gate_line = orch.gate_telemetry.summary_line()
+          if gate_line:
+              print(gate_line, flush=True)
+              session_notes.append(gate_line)
+
           summary = summarize_session(orch, session_id=session_id, extra_notes=session_notes)
           os.makedirs("data/reports", exist_ok=True)
           eod_png_path = os.path.join("data", "reports", f"{session_id}_eod.png")
@@ -255,6 +270,9 @@ jobs:
               f"Window Exit — {session_id} | {effective_hours}h ({timeframe}) | Trades: {summary['trades_taken']} | "
               f"Cash Left: INR {summary['cash_left']:,.2f} | Net PnL: INR {summary['net_pnl']:+,.2f}"
           )
+          if gate_line:
+              caption = f"{caption}\n{gate_line}"
+
           sent_photo = send_telegram_photo(token, target, eod_png_path, caption=caption)
           if not sent_photo:
               expiry_lines = format_positions_with_expiry(summary["open_positions"])
