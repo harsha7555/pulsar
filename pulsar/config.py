@@ -51,8 +51,8 @@ class DecisionConfig:
     min_allocation_pct_per_trade: float = 10.0
     max_allocation_pct_per_trade: float = 50.0
     strike_mode: str = "ATM"
-    sl_pct: float = 25.0
-    tp_pct: float = 50.0
+    sl_pct: float = 20.0
+    tp_pct: float = 30.0
     fee_pct: float = 0.10
     gst_on_fee_pct: float = 18.0
 
