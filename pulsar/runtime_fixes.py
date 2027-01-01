@@ -393,31 +393,63 @@ def render_eod_png(summary: dict[str, Any], out_path: str) -> str:
     return out_path
 
 
-def send_telegram_text(token: str, chat_id: str, text: str) -> bool:
-    if not token or not chat_id:
-        return False
-    try:
-        resp = requests.post(f"https://api.telegram.org/bot{token}/sendMessage", json={"chat_id": chat_id, "text": text}, timeout=15)
-        print(f"[TELEGRAM] TEXT HTTP {resp.status_code}", flush=True)
-        return resp.ok
-    except Exception as exc:
-        print(f"[TELEGRAM] TEXT ERROR -> {exc}", flush=True)
-        return False
+def _telegram_targets(chat_ids: str | list[str] | tuple[str, ...]) -> list[str]:
+    raw_items: list[str] = []
+    if isinstance(chat_ids, str):
+        raw_items = [part.strip() for part in re.split(r"[\s,;]+", chat_ids) if part.strip()]
+    else:
+        for item in chat_ids:
+            if item:
+                raw_items.extend(part.strip() for part in re.split(r"[\s,;]+", str(item)) if part.strip())
+    seen: list[str] = []
+    for item in raw_items:
+        if item not in seen:
+            seen.append(item)
+    return seen
 
 
-def send_telegram_photo(token: str, chat_id: str, photo_path: str, caption: str = "") -> bool:
-    if not token or not chat_id or not os.path.isfile(photo_path):
+def send_telegram_text(token: str, chat_id: str | list[str] | tuple[str, ...], text: str) -> bool:
+    targets = _telegram_targets(chat_id)
+    if not token or not targets:
         return False
-    try:
-        with open(photo_path, "rb") as fh:
+    any_ok = False
+    for target in targets:
+        try:
             resp = requests.post(
-                f"https://api.telegram.org/bot{token}/sendPhoto",
-                data={"chat_id": chat_id, "caption": caption[:1024]},
-                files={"photo": (os.path.basename(photo_path), fh, "image/png")},
-                timeout=30,
+                f"https://api.telegram.org/bot{token}/sendMessage",
+                json={"chat_id": target, "text": text},
+                timeout=15,
             )
-        print(f"[TELEGRAM] PHOTO HTTP {resp.status_code}", flush=True)
-        return resp.ok
-    except Exception as exc:
-        print(f"[TELEGRAM] PHOTO ERROR -> {exc}", flush=True)
+            print(f"[TELEGRAM] TEXT {target} HTTP {resp.status_code}", flush=True)
+            if resp.ok:
+                any_ok = True
+        except Exception as exc:
+            print(f"[TELEGRAM] TEXT {target} ERROR -> {exc}", flush=True)
+    return any_ok
+
+
+def send_telegram_photo(
+    token: str,
+    chat_id: str | list[str] | tuple[str, ...],
+    photo_path: str,
+    caption: str = "",
+) -> bool:
+    targets = _telegram_targets(chat_id)
+    if not token or not targets or not os.path.isfile(photo_path):
         return False
+    any_ok = False
+    for target in targets:
+        try:
+            with open(photo_path, "rb") as fh:
+                resp = requests.post(
+                    f"https://api.telegram.org/bot{token}/sendPhoto",
+                    data={"chat_id": target, "caption": caption[:1024]},
+                    files={"photo": (os.path.basename(photo_path), fh, "image/png")},
+                    timeout=30,
+                )
+            print(f"[TELEGRAM] PHOTO {target} HTTP {resp.status_code}", flush=True)
+            if resp.ok:
+                any_ok = True
+        except Exception as exc:
+            print(f"[TELEGRAM] PHOTO {target} ERROR -> {exc}", flush=True)
+    return any_ok
