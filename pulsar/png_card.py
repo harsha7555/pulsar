@@ -25,6 +25,7 @@ class CardData:
     cash_left_inr: float = 0.0
     pnl_inr: float | None = None
     consensus_summary: str = ""
+    gate_summary: str = ""
     contract_label: str = ""
     series: list[float] = field(default_factory=list)
     extra: dict[str, Any] = field(default_factory=dict)
@@ -47,6 +48,7 @@ class CardData:
             "cash_left_inr": 0.0,
             "pnl_inr": None,
             "consensus_summary": "",
+            "gate_summary": "",
             "contract_label": "",
             "series": [],
         }
@@ -74,6 +76,7 @@ class CardData:
         self.cash_left_inr = float(known["cash_left_inr"] or 0.0)
         self.pnl_inr = float(known["pnl_inr"]) if known["pnl_inr"] is not None else None
         self.consensus_summary = str(known["consensus_summary"])
+        self.gate_summary = str(known["gate_summary"])
         self.contract_label = str(known["contract_label"])
         self.series = [float(x) for x in (known["series"] or [])]
         self.extra = extra
@@ -96,6 +99,7 @@ class CardData:
             "cash_left_inr": self.cash_left_inr,
             "pnl_inr": self.pnl_inr,
             "consensus_summary": self.consensus_summary,
+            "gate_summary": self.gate_summary,
             "contract_label": self.contract_label or self.contract,
             "series": list(self.series),
         }
