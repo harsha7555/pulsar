@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from pulsar.bots.chain_bot import ChainBot
+from pulsar.gate_telemetry import GateTelemetry
 from pulsar.runtime_fixes import (
     auto_close_open_positions,
     extract_contract_symbol,
@@ -72,6 +73,8 @@ class PulsarOrchestrator:
         )
         self.session_id: str = f"PULSAR-{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}"
         self.entered_contracts_this_cycle: set[str] = set()
+        self.gate_telemetry = GateTelemetry()
+        self.last_gate_summary: str = ""
 
     def _open_contract_set(self) -> set[str]:
         if self.exec_bot is None:
@@ -207,11 +210,13 @@ class PulsarOrchestrator:
             return None
 
         if self._is_contract_blocked(symbol, seen):
+            self.gate_telemetry.record("blocked_contract", f"dup:{symbol}")
             print(f"[Exec skipped] Duplicate contract guard blocked {symbol}", flush=True)
             return None
 
         trades_taken = int(getattr(self.exec_bot, "trades_taken", 0) or 0)
         if trades_taken >= self.max_trades_per_session:
+            self.gate_telemetry.record("blocked_contract", "session_cap")
             print(
                 f"[Exec skipped] Session trade cap reached ({trades_taken}/{self.max_trades_per_session})",
                 flush=True,
@@ -220,6 +225,7 @@ class PulsarOrchestrator:
 
         alloc_inr = self._compute_allocation_inr(override_allocation=allocation)
         if alloc_inr <= 0:
+            self.gate_telemetry.record("zero_alloc", f"alloc_zero:{symbol}")
             print(f"[Exec skipped] Insufficient allocation for {symbol}", flush=True)
             return None
 
@@ -249,9 +255,11 @@ class PulsarOrchestrator:
                 )
 
         if opened:
+            self.gate_telemetry.record("trades_opened")
             if not isinstance(getattr(self.exec_bot, "positions", None), dict):
                 normalize_positions_by_contract(self.exec_bot)
         else:
+            self.gate_telemetry.record("blocked_contract", f"open_failed:{symbol}")
             seen.discard(symbol)
             self.entered_contracts_this_cycle.discard(symbol)
         return opened
@@ -308,8 +316,10 @@ class PulsarOrchestrator:
 
         for coin in coins:
             coin_u = str(coin).upper()
+            self.gate_telemetry.record("polls")
             candles = self._fetch_candles_for_coin(coin_u, interval=interval)
             if len(candles) < 36:
+                self.gate_telemetry.record("candles_short", f"short:{coin_u}")
                 continue
 
             closed_candle = candles[-2]
@@ -319,6 +329,7 @@ class PulsarOrchestrator:
                 else getattr(closed_candle, "timestamp_ms", 0)
             )
             if self.last_candle_ts.get(coin_u) == closed_ts:
+                self.gate_telemetry.record("skipped_ts", f"dup_ts:{coin_u}")
                 continue
 
             self.last_candle_ts[coin_u] = closed_ts
@@ -329,6 +340,7 @@ class PulsarOrchestrator:
                 or 0.0
             )
             if spot_ltp <= 0:
+                self.gate_telemetry.record("zero_spot", f"zero_spot:{coin_u}")
                 continue
             self.latest_quotes[coin_u] = spot_ltp
 
@@ -336,6 +348,8 @@ class PulsarOrchestrator:
                 report = self.scout_bot.scan(coin_u, candles, spot_ltp)
                 if report is not None:
                     reports.append(report)
+                else:
+                    self.gate_telemetry.record("scout_none", f"scout_none:{coin_u}")
 
         self._check_emergency_news(cycle_seen)
 
@@ -356,19 +370,27 @@ class PulsarOrchestrator:
             votes = (
                 self.alpha_suite.evaluate(coin_u, candles, report) if self.alpha_suite else []
             )
+            if self.alpha_suite and not votes:
+                self.gate_telemetry.record("alpha_reject", f"alpha_empty:{coin_u}")
+
             decision = self.pulsar.decide(report, votes) if self.pulsar else None
             if decision is None:
+                self.gate_telemetry.record("pulsar_reject", f"decision_none:{coin_u}")
                 continue
 
             action = str(getattr(decision, "action", "REJECT") or "REJECT").upper()
             if action == "REJECT":
+                reason = getattr(decision, "reason", None) or getattr(decision, "summary", "REJECT")
+                self.gate_telemetry.record("pulsar_reject", f"{coin_u}:{reason}")
                 continue
 
             contract = getattr(decision, "contract", "")
             if not contract:
+                self.gate_telemetry.record("pulsar_reject", f"no_contract:{coin_u}")
                 continue
 
             if self._is_contract_blocked(contract, cycle_seen):
+                self.gate_telemetry.record("blocked_contract", f"open:{contract}")
                 print(f"[Exec skipped] Duplicate open contract {contract}", flush=True)
                 continue
 
@@ -403,6 +425,11 @@ class PulsarOrchestrator:
                 time.sleep(sleep_for)
 
         auto_close_open_positions(self, self.latest_quotes, reason="SESSION_WINDOW_END")
+        gate_line = self.gate_telemetry.summary_line(self.session_id)
+        self.last_gate_summary = gate_line
+        print(gate_line, flush=True)
+        notes.append(gate_line)
+
         summary = summarize_session(self, self.session_id, extra_notes=notes)
         render_eod_png(summary, eod_png_path)
 
@@ -410,7 +437,7 @@ class PulsarOrchestrator:
             caption = (
                 f"Window Exit — {self.session_id} | {hours:.1f}h ({interval}) | "
                 f"Trades: {summary['trades_taken']} | Cash Left: INR {summary['cash_left']:,.2f} | "
-                f"Net PnL: INR {summary['net_pnl']:+,.2f}"
+                f"Net PnL: INR {summary['net_pnl']:+,.2f} | {gate_line}"
             )
             send_telegram_photo(telegram_token, telegram_chat_id, eod_png_path, caption=caption)
             send_telegram_text(telegram_token, telegram_chat_id, caption)
