@@ -367,17 +367,40 @@ class PulsarOrchestrator:
                     reports.append(report)
                 else:
                     self.gate_telemetry.record("scout_none", f"scout_none:{coin_u}")
+            else:
+                closes = [
+                    float(c.get("close", 0.0) if isinstance(c, dict) else getattr(c, "close", 0.0) or 0.0)
+                    for c in candles[-10:]
+                ]
+                prev_close = closes[0] if closes and closes[0] > 0 else spot_ltp
+                ret_pct = ((spot_ltp - prev_close) / prev_close) * 100.0 if prev_close > 0 else 0.0
+                side = "CE" if ret_pct >= 0 else "PE"
+                contract = self.chain.select_contract(
+                    coin_u, side, spot_ltp, max(0.8, abs(ret_pct) * 4.0), self.usd_inr_rate
+                )
+                reports.append(
+                    {
+                        "coin": coin_u,
+                        "score": round(abs(ret_pct) + 1.0, 4),
+                        "side": side,
+                        "action": "BUY",
+                        "contract": contract,
+                        "summary": f"fallback_{side}_{ret_pct:+.2f}%",
+                    }
+                )
 
         self._check_emergency_news(cycle_seen)
 
         ranked = sorted(
             reports,
-            key=lambda r: float(getattr(r, "score", 0.0) or 0.0),
+            key=lambda r: float(r.get("score", 0.0) if isinstance(r, dict) else getattr(r, "score", 0.0) or 0.0),
             reverse=True,
         )
 
         for report in ranked:
-            coin_u = str(getattr(report, "coin", "")).upper()
+            coin_u = str(
+                report.get("coin", "") if isinstance(report, dict) else getattr(report, "coin", "")
+            ).upper()
             candles = self.latest_candles.get(coin_u)
             raw_quote = self.latest_quotes.get(coin_u)
             spot_ltp = float(getattr(raw_quote, "ltp", raw_quote) or 0.0)
@@ -390,18 +413,26 @@ class PulsarOrchestrator:
             if self.alpha_suite and not votes:
                 self.gate_telemetry.record("alpha_reject", f"alpha_empty:{coin_u}")
 
-            decision = self.pulsar.decide(report, votes) if self.pulsar else None
+            if isinstance(report, dict) and self.pulsar is None:
+                decision = report
+            else:
+                decision = self.pulsar.decide(report, votes) if self.pulsar else None
             if decision is None:
                 self.gate_telemetry.record("pulsar_reject", f"decision_none:{coin_u}")
                 continue
 
-            action = str(getattr(decision, "action", "REJECT") or "REJECT").upper()
+            action = str(
+                (decision.get("action") if isinstance(decision, dict) else getattr(decision, "action", "REJECT"))
+                or "REJECT"
+            ).upper()
             if action == "REJECT":
-                reason = getattr(decision, "reason", None) or getattr(decision, "summary", "REJECT")
+                reason = (
+                    decision.get("reason") if isinstance(decision, dict) else getattr(decision, "reason", None)
+                ) or "REJECT"
                 self.gate_telemetry.record("pulsar_reject", f"{coin_u}:{reason}")
                 continue
 
-            contract = getattr(decision, "contract", "")
+            contract = decision.get("contract") if isinstance(decision, dict) else getattr(decision, "contract", "")
             if not contract:
                 self.gate_telemetry.record("pulsar_reject", f"no_contract:{coin_u}")
                 continue
@@ -411,10 +442,13 @@ class PulsarOrchestrator:
                 print(f"[Exec skipped] Duplicate open contract {contract}", flush=True)
                 continue
 
+            summary_txt = (
+                decision.get("summary") if isinstance(decision, dict) else getattr(decision, "summary", action)
+            )
             self._safe_open_position(
                 contract,
                 spot_ltp,
-                getattr(decision, "summary", action),
+                summary_txt,
                 candles,
                 cycle_seen=cycle_seen,
             )
