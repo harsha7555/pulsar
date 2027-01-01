@@ -27,6 +27,8 @@ class PulsarOrchestrator:
         alpha_suite: Any,
         pulsar_bot: Any,
         news_bot: Any,
+        feed: Any = None,
+        **kwargs: Any,
     ) -> None:
         self.cfg = cfg
         self.exec_bot = exec_bot
@@ -34,6 +36,8 @@ class PulsarOrchestrator:
         self.alpha_suite = alpha_suite
         self.pulsar = pulsar_bot
         self.news_bot = news_bot
+        self.feed = feed
+        self.extra_deps = kwargs
         self.stop_requested = False
         self.last_candle_ts: dict[str, int] = {}
         self.latest_quotes: dict[str, Any] = {}
@@ -165,6 +169,26 @@ class PulsarOrchestrator:
                     contract, "CE", spot_ltp, {"source": "news_emergency"}, cycle_seen
                 )
 
+    def _fetch_candles_for_coin(self, coin_u: str, interval: str) -> list[dict[str, Any]]:
+        if self.feed is not None:
+            for attr in ("get_candles", "fetch_candles", "candles"):
+                fn = getattr(self.feed, attr, None)
+                if callable(fn):
+                    try:
+                        rows = fn(coin_u, interval=interval, limit=50)
+                        if rows:
+                            return list(rows)
+                    except TypeError:
+                        try:
+                            rows = fn(coin_u, limit=50)
+                            if rows:
+                                return list(rows)
+                        except Exception:
+                            pass
+                    except Exception:
+                        pass
+        return fetch_live_candles_with_retry(coin_u, interval=interval, limit=50)
+
     def step_once(self, interval: str = "1m") -> None:
         cycle_seen: set[str] = set()
         self.entered_contracts_this_cycle = set()
@@ -179,7 +203,7 @@ class PulsarOrchestrator:
 
         for coin in coins:
             coin_u = str(coin).upper()
-            candles = fetch_live_candles_with_retry(coin_u, interval=interval, limit=50)
+            candles = self._fetch_candles_for_coin(coin_u, interval=interval)
             if len(candles) < 36:
                 continue
 
