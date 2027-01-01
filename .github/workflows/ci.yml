@@ -89,6 +89,7 @@ jobs:
           POLL_SECONDS: ${{ github.event.inputs.poll_seconds || '60' }}
         run: |
           python -u - <<'EOF'
+          import importlib
           import inspect
           import os
           import sys
@@ -158,12 +159,137 @@ jobs:
               if api_secret and hasattr(obj, "api_secret"):
                   setattr(obj, "api_secret", api_secret)
 
+          def _try_instantiate(module_names, class_names, cfg_obj):
+              for mod_name in module_names:
+                  try:
+                      mod = importlib.import_module(mod_name)
+                  except Exception:
+                      continue
+                  for cls_name in class_names:
+                      cls = getattr(mod, cls_name, None)
+                      if not callable(cls):
+                          continue
+                      for args, kwargs in (
+                          ((cfg_obj,), {}),
+                          ((getattr(cfg_obj, "pulsar", cfg_obj),), {}),
+                          ((), {}),
+                      ):
+                          try:
+                              return cls(*args, **kwargs)
+                          except TypeError:
+                              continue
+                          except Exception:
+                              break
+              return None
+
+          class _FallbackPaperExecBot:
+              def __init__(self, initial_capital_inr: float = 100000.0) -> None:
+                  self.cash_balance = float(initial_capital_inr)
+                  self.realized_pnl_inr = 0.0
+                  self.trades_taken = 0
+                  self.positions = {}
+                  self.closed_trades = []
+
+              def open_position(self, contract, spot_ltp, summary="", candles=(), allocation_inr=10000.0):
+                  sym = getattr(contract, "contract_symbol", None) or str(contract)
+                  alloc = min(float(allocation_inr or 0.0), self.cash_balance)
+                  if alloc <= 0:
+                      return None
+                  self.cash_balance = round(self.cash_balance - alloc, 2)
+                  self.trades_taken += 1
+                  pos = {
+                      "contract": sym,
+                      "entry_spot": float(spot_ltp),
+                      "entry_premium_inr": alloc,
+                      "total_cost_inr": alloc,
+                      "quantity": 1.0,
+                      "summary": str(summary),
+                  }
+                  self.positions[sym] = pos
+                  return pos
+
+              def close_position(self, symbol_or_coin, mark_prem, reason, candles=()):
+                  key = None
+                  for k in list(self.positions.keys()):
+                      if k == symbol_or_coin or k.startswith(f"{symbol_or_coin}-"):
+                          key = k
+                          break
+                  if key is None:
+                      return None
+                  pos = self.positions.pop(key)
+                  cost = float(pos.get("total_cost_inr") or pos.get("entry_premium_inr") or 0.0)
+                  exit_val = float(mark_prem) if float(mark_prem or 0.0) > 0 else cost
+                  pnl = round(exit_val - cost, 2)
+                  self.cash_balance = round(self.cash_balance + max(0.0, exit_val), 2)
+                  self.realized_pnl_inr = round(self.realized_pnl_inr + pnl, 2)
+                  rec = {"contract": key, "reason": reason, "pnl": pnl}
+                  self.closed_trades.append(rec)
+                  return rec
+
+          init_cap = float(getattr(getattr(cfg, "pulsar", None), "initial_capital_inr", 100000.0) or 100000.0)
+          scout_bot = _try_instantiate(
+              ("pulsar.bots.scout_bot", "pulsar.scout_bot"),
+              ("ScoutBot", "MarketScoutBot", "ScannerBot"),
+              cfg,
+          )
+          alpha_suite = _try_instantiate(
+              ("pulsar.bots.alpha_suite", "pulsar.alpha_suite"),
+              ("AlphaSuite", "AlphaEngine", "AlphaBots"),
+              cfg,
+          )
+          pulsar_bot = _try_instantiate(
+              ("pulsar.bots.pulsar_core", "pulsar.pulsar_core"),
+              ("PulsarCore", "PulsarConsensusBot", "PulsarBot"),
+              cfg,
+          )
+          exec_bot = _try_instantiate(
+              ("pulsar.bots.exec_bot", "pulsar.exec_bot", "pulsar.executor"),
+              ("ExecBot", "PaperExecBot", "ExecutionBot"),
+              cfg,
+          )
+          exec_source = "repo"
+          if exec_bot is None:
+              exec_bot = _FallbackPaperExecBot(initial_capital_inr=init_cap)
+              exec_source = "fallback"
+
+          feed_bot = _try_instantiate(
+              ("pulsar.coindcx_feed", "pulsar.feed"),
+              ("CoinDCXFeed",),
+              cfg,
+          )
+
           sig = inspect.signature(PulsarOrchestrator)
-          params = [
-              p for p in sig.parameters.values()
-              if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)
-          ]
-          orch = PulsarOrchestrator() if not params else PulsarOrchestrator(cfg)
+          accepts_kwargs = any(p.kind == p.VAR_KEYWORD for p in sig.parameters.values())
+          orch_kwargs = {}
+          if accepts_kwargs or "exec_bot" in sig.parameters:
+              orch_kwargs["exec_bot"] = exec_bot
+          if accepts_kwargs or "scout_bot" in sig.parameters:
+              orch_kwargs["scout_bot"] = scout_bot
+          if accepts_kwargs or "alpha_suite" in sig.parameters:
+              orch_kwargs["alpha_suite"] = alpha_suite
+          if accepts_kwargs or "pulsar_bot" in sig.parameters:
+              orch_kwargs["pulsar_bot"] = pulsar_bot
+          if accepts_kwargs or "feed" in sig.parameters:
+              orch_kwargs["feed"] = feed_bot
+
+          orch = PulsarOrchestrator(cfg, **orch_kwargs) if sig.parameters else PulsarOrchestrator()
+
+          if getattr(orch, "exec_bot", None) is None:
+              orch.exec_bot = exec_bot
+          if scout_bot is not None and getattr(orch, "scout_bot", None) is None:
+              orch.scout_bot = scout_bot
+          if alpha_suite is not None and getattr(orch, "alpha_suite", None) is None:
+              orch.alpha_suite = alpha_suite
+          if pulsar_bot is not None and getattr(orch, "pulsar", None) is None:
+              orch.pulsar = pulsar_bot
+
+          print(
+              f"[PIPELINE-WIRING] scout={type(orch.scout_bot).__name__ if orch.scout_bot else 'None'} "
+              f"alpha={type(orch.alpha_suite).__name__ if orch.alpha_suite else 'None'} "
+              f"pulsar={type(orch.pulsar).__name__ if orch.pulsar else 'None'} "
+              f"exec={type(orch.exec_bot).__name__}({exec_source})",
+              flush=True,
+          )
 
           exec_bot = getattr(orch, "exec_bot", None)
           if exec_bot is not None:
@@ -173,7 +299,6 @@ jobs:
                   exec_bot.closed_trades.clear()
               if hasattr(exec_bot, "trades_taken"):
                   exec_bot.trades_taken = 0
-              init_cap = float(getattr(getattr(cfg, "pulsar", None), "initial_capital_inr", 100000.0) or 100000.0)
               for attr in ("cash_balance", "cash_inr", "available_cash_inr"):
                   if hasattr(exec_bot, attr):
                       setattr(exec_bot, attr, init_cap)
