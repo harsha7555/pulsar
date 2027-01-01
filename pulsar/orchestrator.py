@@ -249,7 +249,8 @@ class PulsarOrchestrator:
                 )
 
         if opened:
-            normalize_positions_by_contract(self.exec_bot)
+            if not isinstance(getattr(self.exec_bot, "positions", None), dict):
+                normalize_positions_by_contract(self.exec_bot)
         else:
             seen.discard(symbol)
             self.entered_contracts_this_cycle.discard(symbol)
