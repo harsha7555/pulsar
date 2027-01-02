@@ -130,6 +130,9 @@ jobs:
           ENTRY_SLIPPAGE_BPS = float(os.environ.get("PULSAR_ENTRY_SLIPPAGE_BPS", "25") or "25")
           EXIT_SLIPPAGE_BPS = float(os.environ.get("PULSAR_EXIT_SLIPPAGE_BPS", "35") or "35")
           MAX_SPREAD_PCT = float(os.environ.get("PULSAR_MAX_SPREAD_PCT", "15.0") or "15.0")
+          MAX_HOLD_SEC = float(os.environ.get("PULSAR_MAX_HOLD_SEC", "5400") or "5400")
+          TRAIL_START_PCT = float(os.environ.get("PULSAR_TRAIL_START_PCT", "18.0") or "18.0")
+          TRAIL_LOCK_PCT = float(os.environ.get("PULSAR_TRAIL_LOCK_PCT", "5.0") or "5.0")
           VALID_TIMEFRAMES = {
               "1m": 60_000,
               "5m": 300_000,
@@ -305,6 +308,8 @@ jobs:
           fee_rate = (fee_pct / 100.0) * (1.0 + gst_on_fee_pct / 100.0)
 
           class _FallbackPaperExecBot:
+              _fetch_book = staticmethod(fetch_option_book_quote)
+
               def __init__(
                   self,
                   initial_capital_inr: float = 100000.0,
@@ -315,6 +320,8 @@ jobs:
               ) -> None:
                   self.initial_capital_inr = float(initial_capital_inr)
                   self.fee_rate = float(fee_rate_val)
+                  self.entry_slippage_bps = float(entry_slippage_bps)
+                  self.exit_slippage_bps = float(exit_slippage_bps)
                   self.entry_slippage_mult = 1.0 + max(0.0, float(entry_slippage_bps)) / 10000.0
                   self.exit_slippage_mult = max(0.0, 1.0 - max(0.0, float(exit_slippage_bps)) / 10000.0)
                   self.max_spread_pct = float(max_spread_pct)
@@ -409,6 +416,8 @@ jobs:
                       "lot_size": lot_size,
                       "unit_cost_inr": unit_cost_inr,
                       "summary": str(summary),
+                      "opened_ts": time.time(),
+                      "peak_pnl_pct": 0.0,
                   }
                   self.positions[sym] = pos
                   self._reconcile_cash()
@@ -669,6 +678,7 @@ jobs:
               if not positions:
                   return
               quotes = getattr(orch, "latest_quotes", {}) or {}
+              now_ts = time.time()
               for sym, pos in list(positions.items()):
                   contract_sym = extract_contract_symbol(sym)
                   coin = contract_sym.split("-")[0].upper() if "-" in contract_sym else contract_sym.upper()
@@ -685,16 +695,31 @@ jobs:
                       continue
                   mark_val = _mark_value_inr(pos, spot_ltp, cost)
                   pnl_pct = ((mark_val - cost) / cost) * 100.0
+
+                  peak_pct = float(pos.get("peak_pnl_pct", 0.0) or 0.0) if isinstance(pos, dict) else 0.0
+                  if pnl_pct > peak_pct:
+                      peak_pct = pnl_pct
+                      if isinstance(pos, dict):
+                          pos["peak_pnl_pct"] = peak_pct
+
+                  opened_ts = float(pos.get("opened_ts", now_ts) or now_ts) if isinstance(pos, dict) else now_ts
+                  held_sec = max(0.0, now_ts - opened_ts)
+
+                  exit_reason = None
                   if pnl_pct <= -SL_PCT:
-                      if isinstance(exec_bot, _FallbackPaperExecBot):
-                          exec_bot.close_position(contract_sym, mark_val, f"SL_HIT ({pnl_pct:+.1f}%)", pre_slipped=True)
-                      else:
-                          exec_bot.close_position(contract_sym, mark_val, f"SL_HIT ({pnl_pct:+.1f}%)")
+                      exit_reason = f"SL_HIT ({pnl_pct:+.1f}%)"
                   elif pnl_pct >= TP_PCT:
+                      exit_reason = f"TP_HIT ({pnl_pct:+.1f}%)"
+                  elif peak_pct >= TRAIL_START_PCT and pnl_pct <= TRAIL_LOCK_PCT:
+                      exit_reason = f"TRAIL_EXIT (peak={peak_pct:+.1f}%, now={pnl_pct:+.1f}%)"
+                  elif held_sec >= MAX_HOLD_SEC and pnl_pct < 5.0:
+                      exit_reason = f"TIME_STOP ({held_sec/60:.0f}m, {pnl_pct:+.1f}%)"
+
+                  if exit_reason:
                       if isinstance(exec_bot, _FallbackPaperExecBot):
-                          exec_bot.close_position(contract_sym, mark_val, f"TP_HIT ({pnl_pct:+.1f}%)", pre_slipped=True)
+                          exec_bot.close_position(contract_sym, mark_val, exit_reason, pre_slipped=True)
                       else:
-                          exec_bot.close_position(contract_sym, mark_val, f"TP_HIT ({pnl_pct:+.1f}%)")
+                          exec_bot.close_position(contract_sym, mark_val, exit_reason)
 
           def _run_cycle() -> bool:
               if getattr(cfg, "universe", None) is not None and hasattr(cfg.universe, "timeframe"):
