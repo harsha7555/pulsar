@@ -77,8 +77,22 @@ class PulsarOrchestrator:
         )
         self.session_id: str = f"PULSAR-{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}"
         self.entered_contracts_this_cycle: set[str] = set()
+        self.entered_coins_this_cycle: set[str] = set()
         self.gate_telemetry = GateTelemetry()
         self.last_gate_summary: str = ""
+
+    @staticmethod
+    def _extract_coin(contract_or_pos: Any) -> str:
+        if contract_or_pos is not None and not isinstance(contract_or_pos, (str, dict)):
+            coin = getattr(contract_or_pos, "coin", None)
+            if coin:
+                return str(coin).upper()
+        if isinstance(contract_or_pos, dict) and contract_or_pos.get("coin"):
+            return str(contract_or_pos["coin"]).upper()
+        sym = extract_contract_symbol(contract_or_pos).upper()
+        if not sym:
+            return ""
+        return sym.split("-")[0].upper() if "-" in sym else sym
 
     def _open_contract_set(self) -> set[str]:
         if self.exec_bot is None:
@@ -91,14 +105,28 @@ class PulsarOrchestrator:
                 open_syms.add(sym.upper())
         return open_syms
 
+    def _open_coin_set(self) -> set[str]:
+        if self.exec_bot is None:
+            return set()
+        positions = normalize_positions_by_contract(self.exec_bot)
+        open_coins: set[str] = set()
+        for key, pos in positions.items():
+            coin = self._extract_coin(pos) or self._extract_coin(key)
+            if coin:
+                open_coins.add(coin.upper())
+        return open_coins
+
     def _is_contract_blocked(self, contract: Any, cycle_seen: set[str] | None = None) -> bool:
         seen = cycle_seen if cycle_seen is not None else set()
         sym = extract_contract_symbol(contract).upper()
-        if not sym:
+        coin = self._extract_coin(contract)
+        if not sym or not coin:
             return True
         if sym in seen or sym in self.entered_contracts_this_cycle:
             return True
-        if sym in self._open_contract_set():
+        if coin in self.entered_coins_this_cycle:
+            return True
+        if sym in self._open_contract_set() or coin in self._open_coin_set():
             return True
         return False
 
@@ -213,6 +241,7 @@ class PulsarOrchestrator:
             self.entered_contracts_this_cycle.discard(
                 extract_contract_symbol(pos).upper()
             )
+            self.entered_coins_this_cycle.discard(coin_u)
 
     def _safe_open_position(
         self,
@@ -229,14 +258,13 @@ class PulsarOrchestrator:
 
         seen = cycle_seen if cycle_seen is not None else set()
         symbol = extract_contract_symbol(contract).upper()
-        if not symbol and getattr(contract, "coin", None):
-            symbol = str(contract.coin).upper()
-        if not symbol:
+        coin = self._extract_coin(contract)
+        if not symbol or not coin:
             return None
 
-        if self._is_contract_blocked(symbol, seen):
-            self.gate_telemetry.record("blocked_contract", f"dup:{symbol}")
-            print(f"[Exec skipped] Duplicate contract guard blocked {symbol}", flush=True)
+        if self._is_contract_blocked(contract, seen):
+            self.gate_telemetry.record("blocked_contract", f"coin_or_dup:{coin}:{symbol}")
+            print(f"[Exec skipped] Active leg/duplicate guard blocked {coin} ({symbol})", flush=True)
             return None
 
         trades_taken = int(getattr(self.exec_bot, "trades_taken", 0) or 0)
@@ -259,6 +287,7 @@ class PulsarOrchestrator:
 
         seen.add(symbol)
         self.entered_contracts_this_cycle.add(symbol)
+        self.entered_coins_this_cycle.add(coin)
 
         opened: Any = None
         if callable(getattr(self.exec_bot, "open_position", None)):
@@ -290,6 +319,7 @@ class PulsarOrchestrator:
             self.gate_telemetry.record("blocked_contract", f"open_failed:{symbol}")
             seen.discard(symbol)
             self.entered_contracts_this_cycle.discard(symbol)
+            self.entered_coins_this_cycle.discard(coin)
         return opened
 
     def _check_emergency_news(self, cycle_seen: set[str]) -> None:
@@ -303,7 +333,7 @@ class PulsarOrchestrator:
         action = str(signal.get("action") or "").lower()
         if action == "positive_buy_ce":
             contract = signal.get("contract") or ""
-            coin = extract_contract_symbol(contract).split("-")[0] or "BTC"
+            coin = self._extract_coin(contract) or "BTC"
             raw_quote = self.latest_quotes.get(coin)
             spot_ltp = float(getattr(raw_quote, "ltp", raw_quote) or 0.0)
             if contract and spot_ltp > 0 and not self._is_contract_blocked(contract, cycle_seen):
@@ -352,6 +382,7 @@ class PulsarOrchestrator:
     def step_once(self, interval: str = "1m") -> None:
         cycle_seen: set[str] = set()
         self.entered_contracts_this_cycle = set()
+        self.entered_coins_this_cycle = set()
 
         if self.stop_requested or not self._check_daily_limits():
             return
@@ -469,7 +500,7 @@ class PulsarOrchestrator:
 
             if self._is_contract_blocked(contract, cycle_seen):
                 self.gate_telemetry.record("blocked_contract", f"open:{contract}")
-                print(f"[Exec skipped] Duplicate open contract {contract}", flush=True)
+                print(f"[Exec skipped] Active leg/duplicate guard blocked {contract}", flush=True)
                 continue
 
             summary_txt = (
