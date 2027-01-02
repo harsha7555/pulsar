@@ -114,6 +114,7 @@ jobs:
           import pulsar.runtime_fixes as runtime_fixes
           from pulsar.runtime_fixes import (
               auto_close_open_positions,
+              cache_contract_quote,
               extract_contract_symbol,
               fetch_option_book_quote,
               format_positions_with_expiry,
@@ -404,6 +405,7 @@ jobs:
 
               def open_position(self, contract, spot_ltp, summary="", candles=(), allocation_inr=10000.0):
                   sym = getattr(contract, "contract_symbol", None) or str(contract)
+                  cache_contract_quote(contract)
                   now_mono = time.monotonic()
                   cooldown_until = self._budget_cooldown_until.get(sym, 0.0)
                   if now_mono < cooldown_until:
@@ -418,6 +420,8 @@ jobs:
                   book, is_fresh = _fetch_fresh_book(contract)
                   book_src = str((book or {}).get("source") or "")
                   ask_usd = float(book.get("best_ask_usd") or 0.0) if is_fresh else 0.0
+                  bid_usd = float(book.get("best_bid_usd") or getattr(contract, "bid_usd", 0.0) or 0.0)
+                  mark_usd = float(book.get("mark_usd") or getattr(contract, "mark_usd", 0.0) or getattr(contract, "premium_usd", 0.0) or 0.0)
                   quote_src = "CONTRACT_BOOK" if book_src == "contract_book" else "BOOK_ASK"
                   if ask_usd <= 0:
                       ask_usd = float(getattr(contract, "ask_usd", 0.0) or getattr(contract, "premium_usd", 0.0) or 0.0)
@@ -447,6 +451,7 @@ jobs:
                       )
                       return None
 
+                  cache_contract_quote(sym, bid_usd=bid_usd, ask_usd=raw_prem_usd, mark_usd=mark_usd, lot_size=lot_size)
                   notional = round(qty * unit_cost_inr, 2)
                   entry_fee = round(notional * self.fee_rate, 2)
                   total_cost = round(notional + entry_fee, 2)
@@ -464,6 +469,9 @@ jobs:
                       "entry_premium_inr": notional,
                       "entry_fee_inr": entry_fee,
                       "total_cost_inr": total_cost,
+                      "last_bid_usd": bid_usd,
+                      "last_ask_usd": raw_prem_usd,
+                      "last_mark_usd": mark_usd,
                       "delta": delta,
                       "quantity": float(qty),
                       "lot_size": lot_size,
@@ -503,11 +511,28 @@ jobs:
                   qty = float(pos.get("quantity") or 1.0)
                   lot_size = float(pos.get("lot_size") or 1.0)
                   book, is_fresh = _fetch_fresh_book(sym)
+                  book_src = str((book or {}).get("source") or "")
                   if is_fresh and float(book.get("best_bid_usd") or 0.0) > 0:
+                      bid_usd = float(book["best_bid_usd"])
+                      pos["last_bid_usd"] = bid_usd
+                      if float(book.get("mark_usd") or 0.0) > 0:
+                          pos["last_mark_usd"] = float(book["mark_usd"])
                       sell_mult = min(self.exit_slippage_mult, self._effective_book_slippage(book, 1.0, self.max_spread_pct))
-                      adj_bid = float(book["best_bid_usd"]) * sell_mult
-                      pos["last_mark_src"] = "BOOK_BID"
+                      adj_bid = bid_usd * sell_mult
+                      pos["last_mark_src"] = "CONTRACT_BID" if book_src == "contract_book" else "BOOK_BID"
                       return round(adj_bid * usd_inr * lot_size * qty, 2)
+
+                  cached_bid = float(pos.get("last_bid_usd") or 0.0)
+                  if cached_bid > 0:
+                      adj_bid = cached_bid * self.exit_slippage_mult
+                      pos["last_mark_src"] = "CONTRACT_BID"
+                      return round(adj_bid * usd_inr * lot_size * qty, 2)
+
+                  cached_mark = float((book or {}).get("mark_usd") or pos.get("last_mark_usd") or 0.0)
+                  if cached_mark > 0:
+                      adj_mark = cached_mark * self.exit_slippage_mult
+                      pos["last_mark_src"] = "CONTRACT_MARK"
+                      return round(adj_mark * usd_inr * lot_size * qty, 2)
 
                   entry_spot = float(pos.get("entry_spot") or spot_ltp or 0.0)
                   cost = float(pos.get("entry_premium_inr") or pos.get("total_cost_inr") or 0.0)
