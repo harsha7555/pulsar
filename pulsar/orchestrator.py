@@ -11,6 +11,7 @@ from pulsar.runtime_fixes import (
     auto_close_open_positions,
     extract_contract_symbol,
     fetch_live_candles_with_retry,
+    fetch_option_book_quote,
     normalize_positions_by_contract,
     render_eod_png,
     sanitize_timestamp_ms,
@@ -118,13 +119,12 @@ class PulsarOrchestrator:
             return False
         return True
 
-    def _compute_allocation_inr(self, override_allocation: float | None = None) -> float:
-        if override_allocation is not None:
-            return round(float(override_allocation), 2)
-        pulsar_cfg = getattr(self.cfg, "pulsar", self.cfg)
-        min_alloc = float(getattr(pulsar_cfg, "min_allocation_inr", 5000.0) or 5000.0)
-        max_alloc = float(getattr(pulsar_cfg, "max_allocation_inr", 50000.0) or 50000.0)
-
+    def _compute_allocation_inr(
+        self,
+        override_allocation: float | None = None,
+        decision_or_report: Any = None,
+    ) -> float:
+        """Respect bot-decided budget first; only clamp to available cash."""
         cash_raw: Any = None
         if self.exec_bot is not None:
             for attr in ("cash_balance", "cash_inr", "available_cash_inr"):
@@ -132,14 +132,31 @@ class PulsarOrchestrator:
                 if val is not None:
                     cash_raw = val
                     break
-
-        cash = max_alloc if cash_raw is None else float(cash_raw)
+        cash = 100000.0 if cash_raw is None else float(cash_raw)
         if cash <= 0:
             return 0.0
-        target = min(max_alloc, cash * 0.5)
-        if target < min_alloc:
-            return cash if cash >= 500.0 else 0.0
-        return round(target, 2)
+
+        bot_budget: Any = override_allocation
+        if bot_budget is None and decision_or_report is not None:
+            for key in ("allocation_inr", "budget_inr", "target_allocation_inr"):
+                if isinstance(decision_or_report, dict) and decision_or_report.get(key) is not None:
+                    bot_budget = decision_or_report[key]
+                    break
+                val = getattr(decision_or_report, key, None)
+                if val is not None:
+                    bot_budget = val
+                    break
+
+        if bot_budget is not None:
+            return round(max(0.0, min(float(bot_budget), cash)), 2)
+
+        pulsar_cfg = getattr(self.cfg, "pulsar", self.cfg)
+        default_alloc = float(
+            getattr(pulsar_cfg, "allocation_per_trade_inr", None)
+            or getattr(pulsar_cfg, "max_allocation_inr", 50000.0)
+            or 50000.0
+        )
+        return round(min(default_alloc, cash), 2)
 
     def _queue_pending(self, decision: Any, spot_usd: float, candles: Any = ()) -> str:
         pid = uuid.uuid4().hex[:8]
@@ -169,6 +186,7 @@ class PulsarOrchestrator:
                     item["spot_usd"],
                     getattr(decision, "summary", "MANUAL CE signal"),
                     item["candles"],
+                    decision_obj=decision,
                 )
 
     def _exit_positions(self, coin: str, reason: str, candles: Any = ()) -> None:
@@ -178,15 +196,18 @@ class PulsarOrchestrator:
         positions = getattr(self.exec_bot, "positions", None)
         if isinstance(positions, dict) and coin_u in positions:
             pos = positions[coin_u]
-            mark = (
-                self.exec_bot.current_premium_inr(
+            sym = extract_contract_symbol(pos) or coin_u
+            book = fetch_option_book_quote(sym)
+            if book.get("best_bid_usd", 0.0) > 0:
+                mark = round(float(book["best_bid_usd"]) * self.usd_inr_rate, 2)
+            elif callable(getattr(self.exec_bot, "current_premium_inr", None)):
+                mark = self.exec_bot.current_premium_inr(
                     pos,
                     float(getattr(self.latest_quotes.get(coin_u), "ltp", 0.0) or 0.0),
                     self.usd_inr_rate,
                 )
-                if callable(getattr(self.exec_bot, "current_premium_inr", None))
-                else float(getattr(pos, "entry_premium_inr", 0.0) or 0.0)
-            )
+            else:
+                mark = float(getattr(pos, "entry_premium_inr", 0.0) or 0.0)
             if callable(getattr(self.exec_bot, "close_position", None)):
                 self.exec_bot.close_position(coin_u, mark, reason, candles=candles)
             self.entered_contracts_this_cycle.discard(
@@ -201,6 +222,7 @@ class PulsarOrchestrator:
         candles_or_meta: Any = (),
         cycle_seen: set[str] | None = None,
         allocation: float | None = None,
+        decision_obj: Any = None,
     ) -> Any:
         if self.exec_bot is None:
             return None
@@ -226,7 +248,10 @@ class PulsarOrchestrator:
             )
             return None
 
-        alloc_inr = self._compute_allocation_inr(override_allocation=allocation)
+        alloc_inr = self._compute_allocation_inr(
+            override_allocation=allocation,
+            decision_or_report=decision_obj,
+        )
         if alloc_inr <= 0:
             self.gate_telemetry.record("zero_alloc", f"alloc_zero:{symbol}")
             print(f"[Exec skipped] Insufficient allocation for {symbol}", flush=True)
@@ -283,7 +308,12 @@ class PulsarOrchestrator:
             spot_ltp = float(getattr(raw_quote, "ltp", raw_quote) or 0.0)
             if contract and spot_ltp > 0 and not self._is_contract_blocked(contract, cycle_seen):
                 self._safe_open_position(
-                    contract, spot_ltp, "news_emergency", (), cycle_seen=cycle_seen
+                    contract,
+                    spot_ltp,
+                    "news_emergency",
+                    (),
+                    cycle_seen=cycle_seen,
+                    decision_obj=signal,
                 )
 
     def _fetch_candles_for_coin(self, coin_u: str, interval: str) -> list[Any]:
@@ -451,6 +481,7 @@ class PulsarOrchestrator:
                 summary_txt,
                 candles,
                 cycle_seen=cycle_seen,
+                decision_obj=decision,
             )
 
     def run_until_deadline(
