@@ -133,6 +133,7 @@ jobs:
           MAX_HOLD_SEC = float(os.environ.get("PULSAR_MAX_HOLD_SEC", "5400") or "5400")
           TRAIL_START_PCT = float(os.environ.get("PULSAR_TRAIL_START_PCT", "18.0") or "18.0")
           TRAIL_LOCK_PCT = float(os.environ.get("PULSAR_TRAIL_LOCK_PCT", "5.0") or "5.0")
+          MAX_BOOK_AGE_SEC = float(os.environ.get("PULSAR_MAX_BOOK_AGE_SEC", "30") or "30")
           VALID_TIMEFRAMES = {
               "1m": 60_000,
               "5m": 300_000,
@@ -307,6 +308,29 @@ jobs:
           gst_on_fee_pct = float(getattr(pulsar_cfg, "gst_on_fee_pct", 18.0) or 18.0)
           fee_rate = (fee_pct / 100.0) * (1.0 + gst_on_fee_pct / 100.0)
 
+          def _fetch_fresh_book(sym: str, max_age_sec: float = MAX_BOOK_AGE_SEC) -> tuple[dict, bool]:
+              book = fetch_option_book_quote(sym) or {}
+              if not isinstance(book, dict):
+                  return {}, False
+              age_raw = book.get("age_sec")
+              if age_raw is not None:
+                  try:
+                      if float(age_raw) > max_age_sec:
+                          return book, False
+                  except Exception:
+                      pass
+              ts_raw = book.get("timestamp_ms") or book.get("ts_ms") or book.get("ts")
+              if ts_raw is not None:
+                  try:
+                      ts_val = float(ts_raw)
+                      if ts_val > 1e12:
+                          ts_val /= 1000.0
+                      if ts_val > 0 and (time.time() - ts_val) > max_age_sec:
+                          return book, False
+                  except Exception:
+                      pass
+              return book, True
+
           class _FallbackPaperExecBot:
               _fetch_book = staticmethod(fetch_option_book_quote)
 
@@ -369,15 +393,19 @@ jobs:
                   delta = float(getattr(contract, "delta", 0.5 if side == "CE" else -0.5) or 0.5)
                   usd_inr = float(getattr(getattr(self, "orch_ref", None), "usd_inr_rate", 85.0) or 85.0)
 
-                  book = fetch_option_book_quote(sym)
-                  ask_usd = float(book.get("best_ask_usd") or getattr(contract, "ask_usd", 0.0) or 0.0)
-                  raw_prem_usd = ask_usd if ask_usd > 0 else float(getattr(contract, "premium_usd", 0.0) or 0.0)
+                  book, is_fresh = _fetch_fresh_book(sym)
+                  ask_usd = float(book.get("best_ask_usd") or 0.0) if is_fresh else 0.0
+                  quote_src = "BOOK_ASK"
+                  if ask_usd <= 0:
+                      ask_usd = float(getattr(contract, "ask_usd", 0.0) or getattr(contract, "premium_usd", 0.0) or 0.0)
+                      quote_src = "STALE_BOOK_FALLBACK" if book else "CONTRACT_FALLBACK"
+                  raw_prem_usd = ask_usd
                   if raw_prem_usd <= 0:
                       self._failed_symbols[sym] = self._failed_symbols.get(sym, 0) + 1
                       print(f"[Exec skipped] Missing/zero ask quote for {sym}", flush=True)
                       return None
 
-                  buy_mult = self._effective_book_slippage(book, self.entry_slippage_mult, self.max_spread_pct)
+                  buy_mult = self._effective_book_slippage(book if is_fresh else {}, self.entry_slippage_mult, self.max_spread_pct)
                   prem_usd = round(raw_prem_usd * buy_mult, 6)
                   lot_size = float(book.get("lot_size") or getattr(contract, "lot_size", 1.0) or 1.0)
                   if lot_size <= 0:
@@ -415,6 +443,7 @@ jobs:
                       "quantity": float(qty),
                       "lot_size": lot_size,
                       "unit_cost_inr": unit_cost_inr,
+                      "quote_src": quote_src,
                       "summary": str(summary),
                       "opened_ts": time.time(),
                       "peak_pnl_pct": 0.0,
@@ -422,433 +451,4 @@ jobs:
                   self.positions[sym] = pos
                   self._reconcile_cash()
                   msg = (
-                      f"[OPEN] {sym} ({side}) qty={qty} @ fill_ask=${prem_usd:.2f} (raw=${raw_prem_usd:.2f}) "
-                      f"spot={float(spot_ltp):.2f} | cost=INR {total_cost:,.2f} (fee={entry_fee:.2f}) "
-                      f"| cash=INR {self.cash_balance:,.2f} | tf={timeframe}"
-                  )
-                  print(msg, flush=True)
-                  meta = {
-                      "contract": sym,
-                      "coin": sym.split("-")[0] if "-" in sym else sym,
-                      "side": side,
-                      "quantity": float(qty),
-                      "entry_prem_inr": notional,
-                      "entry_fee_inr": entry_fee,
-                      "spot_ltp": float(spot_ltp),
-                      "summary": str(summary),
-                  }
-                  if self.orch_ref is not None:
-                      _send_event_png("OPEN", msg, self.orch_ref, self.session_tag, [msg], event_meta=meta)
-                  else:
-                      send_telegram_text(token, targets, msg)
-                  return pos
-
-              def estimate_mark_inr(self, pos: dict, spot_ltp: float) -> float:
-                  sym = pos.get("contract", "")
-                  usd_inr = float(getattr(getattr(self, "orch_ref", None), "usd_inr_rate", 85.0) or 85.0)
-                  qty = float(pos.get("quantity") or 1.0)
-                  lot_size = float(pos.get("lot_size") or 1.0)
-                  book = fetch_option_book_quote(sym)
-                  if book.get("best_bid_usd", 0.0) > 0:
-                      sell_mult = min(self.exit_slippage_mult, self._effective_book_slippage(book, 1.0, self.max_spread_pct))
-                      adj_bid = float(book["best_bid_usd"]) * sell_mult
-                      return round(adj_bid * usd_inr * lot_size * qty, 2)
-
-                  entry_spot = float(pos.get("entry_spot") or spot_ltp or 0.0)
-                  cost = float(pos.get("entry_premium_inr") or pos.get("total_cost_inr") or 0.0)
-                  entry_prem_usd = float(pos.get("entry_premium_usd") or 0.0)
-                  delta = float(pos.get("delta") or (0.5 if pos.get("side") == "CE" else -0.5))
-                  if entry_spot <= 0 or spot_ltp <= 0 or cost <= 0:
-                      return cost
-                  if entry_prem_usd > 0:
-                      move_usd = (spot_ltp - entry_spot) * delta
-                      pct_change = max(-0.99, move_usd / entry_prem_usd)
-                  else:
-                      sign = 1.0 if pos.get("side") == "CE" else -1.0
-                      pct_change = max(-0.99, ((spot_ltp - entry_spot) / entry_spot) * sign * 10.0)
-                  return round(max(0.0, cost * (1.0 + pct_change) * self.exit_slippage_mult), 2)
-
-              def close_position(self, symbol_or_coin, mark_prem, reason, candles=(), pre_slipped: bool = False):
-                  key = None
-                  for k in list(self.positions.keys()):
-                      if k == symbol_or_coin or k.startswith(f"{symbol_or_coin}-"):
-                          key = k
-                          break
-                  if key is None:
-                      return None
-                  pos = self.positions.pop(key)
-                  entry_cost = float(pos.get("total_cost_inr") or pos.get("entry_premium_inr") or 0.0)
-                  entry_fee = float(pos.get("entry_fee_inr") or 0.0)
-                  marked = float(pos.get("mark_premium_inr") or 0.0) if isinstance(pos, dict) else 0.0
-                  passed = float(mark_prem or 0.0)
-                  raw_proceeds = passed if passed > 0 else (marked if marked > 0 else entry_cost)
-                  already_slipped = bool(pre_slipped or pos.get("_mark_pre_slipped", False))
-                  gross_proceeds = round(raw_proceeds if already_slipped else (raw_proceeds * self.exit_slippage_mult), 2)
-                  exit_fee = round(gross_proceeds * self.fee_rate, 2)
-                  net_proceeds = round(gross_proceeds - exit_fee, 2)
-
-                  self.total_fees_inr = round(self.total_fees_inr + exit_fee, 2)
-                  pnl = round(net_proceeds - entry_cost, 2)
-                  self.realized_pnl_inr = round(self.realized_pnl_inr + pnl, 2)
-                  self._reconcile_cash()
-
-                  rec = {
-                      "contract": key,
-                      "reason": reason,
-                      "pnl": pnl,
-                      "fees_inr": round(entry_fee + exit_fee, 2),
-                      "exit_value": net_proceeds,
-                  }
-                  self.closed_trades.append(rec)
-                  msg = (
-                      f"[CLOSE] {key} | {reason} | net_exit=INR {net_proceeds:,.2f} (fee={exit_fee:.2f}) "
-                      f"| PnL=INR {pnl:+,.2f} | cash=INR {self.cash_balance:,.2f}"
-                  )
-                  print(msg, flush=True)
-                  meta = {
-                      "contract": key,
-                      "coin": key.split("-")[0] if "-" in key else key,
-                      "side": str(pos.get("side") or ("PE" if key.endswith("-PE") else "CE")).upper(),
-                      "quantity": float(pos.get("quantity") or 0.0),
-                      "exit_prem_inr": net_proceeds,
-                      "fees_inr": round(entry_fee + exit_fee, 2),
-                      "pnl_inr": pnl,
-                      "reason": str(reason),
-                  }
-                  if self.suppress_close_png:
-                      send_telegram_text(token, targets, msg)
-                  elif self.orch_ref is not None:
-                      _send_event_png("CLOSE", msg, self.orch_ref, self.session_tag, [msg], event_meta=meta)
-                  else:
-                      send_telegram_text(token, targets, msg)
-                  return rec
-
-          scout_bot = _try_instantiate(
-              ("pulsar.bots.scout_bot", "pulsar.scout_bot"),
-              ("ScoutBot", "MarketScoutBot", "ScannerBot"),
-              cfg,
-          )
-          alpha_suite = _try_instantiate(
-              ("pulsar.bots.alpha_suite", "pulsar.alpha_suite"),
-              ("AlphaSuite", "AlphaEngine", "AlphaBots"),
-              cfg,
-          )
-          pulsar_bot = _try_instantiate(
-              ("pulsar.bots.pulsar_core", "pulsar.pulsar_core"),
-              ("PulsarCore", "PulsarConsensusBot", "PulsarBot"),
-              cfg,
-          )
-          exec_bot = _try_instantiate(
-              ("pulsar.bots.exec_bot", "pulsar.exec_bot", "pulsar.executor"),
-              ("ExecBot", "PaperExecBot", "ExecutionBot"),
-              cfg,
-          )
-          exec_source = "repo"
-          if exec_bot is None:
-              exec_bot = _FallbackPaperExecBot(initial_capital_inr=init_cap, fee_rate_val=fee_rate)
-              exec_source = "fallback"
-
-          feed_bot = _try_instantiate(
-              ("pulsar.coindcx_feed", "pulsar.feed"),
-              ("CoinDCXFeed",),
-              cfg,
-          )
-
-          sig = inspect.signature(PulsarOrchestrator)
-          accepts_kwargs = any(p.kind == p.VAR_KEYWORD for p in sig.parameters.values())
-          orch_kwargs = {}
-          if accepts_kwargs or "exec_bot" in sig.parameters:
-              orch_kwargs["exec_bot"] = exec_bot
-          if accepts_kwargs or "scout_bot" in sig.parameters:
-              orch_kwargs["scout_bot"] = scout_bot
-          if accepts_kwargs or "alpha_suite" in sig.parameters:
-              orch_kwargs["alpha_suite"] = alpha_suite
-          if accepts_kwargs or "pulsar_bot" in sig.parameters:
-              orch_kwargs["pulsar_bot"] = pulsar_bot
-          if accepts_kwargs or "feed" in sig.parameters:
-              orch_kwargs["feed"] = feed_bot
-
-          orch = PulsarOrchestrator(cfg, **orch_kwargs) if sig.parameters else PulsarOrchestrator()
-
-          if getattr(orch, "exec_bot", None) is None:
-              orch.exec_bot = exec_bot
-          if scout_bot is not None and getattr(orch, "scout_bot", None) is None:
-              orch.scout_bot = scout_bot
-          if alpha_suite is not None and getattr(orch, "alpha_suite", None) is None:
-              orch.alpha_suite = alpha_suite
-          if pulsar_bot is not None and getattr(orch, "pulsar", None) is None:
-              orch.pulsar = pulsar_bot
-
-          session_id = getattr(orch, "session_id", f"PULSAR-{start_ist.strftime('%Y%m%d-%H%M%S')}")
-          if isinstance(orch.exec_bot, _FallbackPaperExecBot):
-              orch.exec_bot.orch_ref = orch
-              orch.exec_bot.session_tag = session_id
-
-          print(
-              f"[TIMEFRAME-LOCK] start_ist={start_ist.strftime('%Y-%m-%d %H:%M:%S IST')} "
-              f"tf={timeframe} ({tf_ms}ms) poll={max(5, int(os.environ.get('POLL_SECONDS', '60') or '60'))}s",
-              flush=True,
-          )
-          print(
-              f"[PIPELINE-WIRING] scout={type(orch.scout_bot).__name__ if orch.scout_bot else 'None'} "
-              f"alpha={type(orch.alpha_suite).__name__ if orch.alpha_suite else 'None'} "
-              f"pulsar={type(orch.pulsar).__name__ if orch.pulsar else 'None'} "
-              f"exec={type(orch.exec_bot).__name__}({exec_source}) "
-              f"SL={SL_PCT:.0f}% TP={TP_PCT:.0f}% fee_rate={fee_rate*100:.4f}% "
-              f"slip=({ENTRY_SLIPPAGE_BPS:.0f}/{EXIT_SLIPPAGE_BPS:.0f})bps targets={len(targets)}",
-              flush=True,
-          )
-
-          exec_bot = getattr(orch, "exec_bot", None)
-          if exec_bot is not None:
-              if hasattr(exec_bot, "positions") and isinstance(exec_bot.positions, dict):
-                  exec_bot.positions.clear()
-              if hasattr(exec_bot, "closed_trades") and isinstance(exec_bot.closed_trades, list):
-                  exec_bot.closed_trades.clear()
-              if hasattr(exec_bot, "trades_taken"):
-                  exec_bot.trades_taken = 0
-              if hasattr(exec_bot, "realized_pnl_inr"):
-                  exec_bot.realized_pnl_inr = 0.0
-              if hasattr(exec_bot, "total_fees_inr"):
-                  exec_bot.total_fees_inr = 0.0
-              if hasattr(exec_bot, "initial_capital_inr"):
-                  exec_bot.initial_capital_inr = init_cap
-              for attr in ("cash_balance", "cash_inr", "available_cash_inr"):
-                  if hasattr(exec_bot, attr):
-                      setattr(exec_bot, attr, init_cap)
-
-          requested_hours = max(0.5, min(6.0, float(os.environ.get("RUN_HOURS", "0.5") or "0.5")))
-          effective_hours = min(requested_hours, 5.75)
-          loop_seconds = effective_hours * 3600.0
-          poll_seconds = max(5, int(os.environ.get("POLL_SECONDS", "60") or "60"))
-          deadline_mono = time.monotonic() + loop_seconds
-          end_ist = datetime.fromtimestamp(start_utc.timestamp() + loop_seconds, tz=ist)
-          session_notes = [
-              f"Live window: {start_ist.strftime('%H:%M IST')} -> {end_ist.strftime('%H:%M IST')} "
-              f"({effective_hours}h, tf={timeframe}, SL={SL_PCT:.0f}%, TP={TP_PCT:.0f}%, "
-              f"slip={ENTRY_SLIPPAGE_BPS:.0f}/{EXIT_SLIPPAGE_BPS:.0f}bps)."
-          ]
-          if effective_hours < requested_hours:
-              session_notes.append("Trimmed from 6.0h to 5.75h for safe EOD square-off before 6h runner limit.")
-
-          def _fetch_live_tf_candles(coin: str) -> list[dict]:
-              now_ms = int(time.time() * 1000)
-              max_age_ms = max(tf_ms * 4, 300_000)
-              bars = runtime_fixes.fetch_live_candles_with_retry(coin, interval=timeframe, limit=50, retries=2)
-              if not bars:
-                  return []
-              fresh = [b for b in bars if (now_ms - int(b.get("timestamp_ms", 0) or 0)) <= max_age_ms]
-              if not fresh:
-                  print(f"[LIVE-FEED] {coin} tf={timeframe} STALE latest_ts={bars[-1].get('timestamp_ms')} now_ms={now_ms}", flush=True)
-                  return []
-              return fresh
-
-          def _refresh_all_symbols() -> dict:
-              ts_map = getattr(orch, "last_candle_ts", None)
-              if not isinstance(ts_map, dict):
-                  ts_map = {}
-                  setattr(orch, "last_candle_ts", ts_map)
-              quotes = getattr(orch, "latest_quotes", None)
-              if not isinstance(quotes, dict):
-                  quotes = {}
-                  setattr(orch, "latest_quotes", quotes)
-
-              fetched = {}
-              for coin in SYMBOLS:
-                  bars = _fetch_live_tf_candles(coin)
-                  if bars:
-                      ts_val = int(bars[-1]["timestamp_ms"])
-                      ts_map[coin] = ts_val
-                      quotes[coin] = float(bars[-1]["close"])
-                      fetched[coin] = bars
-              return fetched
-
-          def _mark_value_inr(pos: dict | object, spot_ltp: float, cost: float) -> float:
-              usd_inr = float(getattr(orch, "usd_inr_rate", 85.0) or 85.0)
-              if callable(getattr(exec_bot, "current_premium_inr", None)):
-                  return float(exec_bot.current_premium_inr(pos, spot_ltp, usd_inr))
-              if callable(getattr(exec_bot, "estimate_mark_inr", None)) and isinstance(pos, dict):
-                  return float(exec_bot.estimate_mark_inr(pos, spot_ltp))
-              return cost
-
-          def _enforce_sl_tp() -> None:
-              if exec_bot is None:
-                  return
-              positions = normalize_positions_by_contract(exec_bot)
-              if not positions:
-                  return
-              quotes = getattr(orch, "latest_quotes", {}) or {}
-              now_ts = time.time()
-              for sym, pos in list(positions.items()):
-                  contract_sym = extract_contract_symbol(sym)
-                  coin = contract_sym.split("-")[0].upper() if "-" in contract_sym else contract_sym.upper()
-                  raw_q = quotes.get(coin)
-                  spot_ltp = float(getattr(raw_q, "ltp", raw_q) or 0.0)
-                  if spot_ltp <= 0:
-                      continue
-                  cost = float(
-                      (pos.get("total_cost_inr") or pos.get("entry_premium_inr") or 0.0)
-                      if isinstance(pos, dict)
-                      else (getattr(pos, "total_cost_inr", 0.0) or getattr(pos, "entry_premium_inr", 0.0) or 0.0)
-                  )
-                  if cost <= 0:
-                      continue
-                  mark_val = _mark_value_inr(pos, spot_ltp, cost)
-                  pnl_pct = ((mark_val - cost) / cost) * 100.0
-
-                  peak_pct = float(pos.get("peak_pnl_pct", 0.0) or 0.0) if isinstance(pos, dict) else 0.0
-                  if pnl_pct > peak_pct:
-                      peak_pct = pnl_pct
-                      if isinstance(pos, dict):
-                          pos["peak_pnl_pct"] = peak_pct
-
-                  opened_ts = float(pos.get("opened_ts", now_ts) or now_ts) if isinstance(pos, dict) else now_ts
-                  held_sec = max(0.0, now_ts - opened_ts)
-
-                  exit_reason = None
-                  if pnl_pct <= -SL_PCT:
-                      exit_reason = f"SL_HIT ({pnl_pct:+.1f}%)"
-                  elif pnl_pct >= TP_PCT:
-                      exit_reason = f"TP_HIT ({pnl_pct:+.1f}%)"
-                  elif peak_pct >= TRAIL_START_PCT and pnl_pct <= TRAIL_LOCK_PCT:
-                      exit_reason = f"TRAIL_EXIT (peak={peak_pct:+.1f}%, now={pnl_pct:+.1f}%)"
-                  elif held_sec >= MAX_HOLD_SEC and pnl_pct < 5.0:
-                      exit_reason = f"TIME_STOP ({held_sec/60:.0f}m, {pnl_pct:+.1f}%)"
-
-                  if exit_reason:
-                      if isinstance(exec_bot, _FallbackPaperExecBot):
-                          exec_bot.close_position(contract_sym, mark_val, exit_reason, pre_slipped=True)
-                      else:
-                          exec_bot.close_position(contract_sym, mark_val, exit_reason)
-
-          def _run_cycle() -> bool:
-              if getattr(cfg, "universe", None) is not None and hasattr(cfg.universe, "timeframe"):
-                  setattr(cfg.universe, "timeframe", timeframe)
-              fetched = _refresh_all_symbols()
-              if exec_bot is not None:
-                  normalize_positions_by_contract(exec_bot)
-              _enforce_sl_tp()
-              if not fetched:
-                  print(f"[LIVE-FEED] No fresh {timeframe} candles in this cycle; keeping SL/TP watch", flush=True)
-                  if hasattr(orch, "gate_telemetry"):
-                      orch.gate_telemetry.record("no_chain", "stale_or_empty_candles")
-                  return True
-              before_count = int(getattr(exec_bot, "trades_taken", 0) or 0) if exec_bot is not None else 0
-              before_open = set(normalize_positions_by_contract(exec_bot).keys()) if exec_bot is not None else set()
-              for name in ("step_once", "run_once", "tick", "cycle"):
-                  fn = getattr(orch, name, None)
-                  if callable(fn):
-                      try:
-                          fn(interval=timeframe)
-                      except TypeError:
-                          fn()
-                      after_count = int(getattr(exec_bot, "trades_taken", 0) or 0) if exec_bot is not None else 0
-                      after_open = set(normalize_positions_by_contract(exec_bot).keys()) if exec_bot is not None else set()
-                      if exec_bot is not None and not isinstance(exec_bot, _FallbackPaperExecBot):
-                          for sym in sorted(after_open - before_open):
-                              msg = f"[OPEN] {sym} | tf={timeframe} | session={session_id}"
-                              _send_event_png("OPEN", msg, orch, session_id, [msg])
-                          if after_count > before_count and not (after_open - before_open):
-                              msg = f"[OPEN] trade #{after_count} | tf={timeframe} | session={session_id}"
-                              _send_event_png("OPEN", msg, orch, session_id, [msg])
-                      return True
-              orch.run()
-              return False
-
-          send_telegram_text(
-              token,
-              targets,
-              f"Pulsar FRESH {effective_hours}h (req {requested_hours}h, tf={timeframe}, "
-              f"{start_ist.strftime('%H:%M')}->{end_ist.strftime('%H:%M')} IST, SL {SL_PCT:.0f}% / TP {TP_PCT:.0f}%) started — {session_id}",
-          )
-
-          while time.monotonic() < deadline_mono and not getattr(orch, "stop_requested", False):
-              if not _run_cycle():
-                  break
-              rem = deadline_mono - time.monotonic()
-              if rem <= 0:
-                  break
-              time.sleep(min(poll_seconds, rem))
-
-          latest_quotes = getattr(orch, "latest_quotes", {}) or {}
-          orig_send_photo = runtime_fixes.send_telegram_photo
-          orig_auto_close = runtime_fixes.auto_close_open_positions
-
-          if isinstance(exec_bot, _FallbackPaperExecBot):
-              exec_bot.suppress_close_png = True
-
-          def _silent_photo(*args, **kwargs):
-              return True
-
-          def _quiet_auto_close(orch_obj, quotes_obj, reason="SESSION_WINDOW_END"):
-              runtime_fixes.send_telegram_photo = _silent_photo
-              try:
-                  return orig_auto_close(orch_obj, quotes_obj, reason=reason)
-              finally:
-                  runtime_fixes.send_telegram_photo = orig_send_photo
-
-          if exec_bot is not None:
-              for sym, pos in list(normalize_positions_by_contract(exec_bot).items()):
-                  contract_sym = extract_contract_symbol(sym)
-                  coin = contract_sym.split("-")[0].upper() if "-" in contract_sym else contract_sym.upper()
-                  raw_q = latest_quotes.get(coin)
-                  spot_ltp = float(getattr(raw_q, "ltp", raw_q) or 0.0)
-                  cost = float(
-                      (pos.get("total_cost_inr") or pos.get("entry_premium_inr") or 0.0)
-                      if isinstance(pos, dict)
-                      else (getattr(pos, "total_cost_inr", 0.0) or getattr(pos, "entry_premium_inr", 0.0) or 0.0)
-                  )
-                  mark_val = _mark_value_inr(pos, spot_ltp, cost) if spot_ltp > 0 else cost
-                  if isinstance(pos, dict):
-                      pos["mark_premium_inr"] = mark_val
-                      pos["_mark_pre_slipped"] = True if spot_ltp > 0 else False
-
-          runtime_fixes.auto_close_open_positions = _quiet_auto_close
-          try:
-              closed_at_eod = runtime_fixes.auto_close_open_positions(orch, latest_quotes, reason="SESSION_WINDOW_END")
-          finally:
-              runtime_fixes.auto_close_open_positions = orig_auto_close
-
-          if closed_at_eod:
-              session_notes.append(f"Closed {len(closed_at_eod)} open leg(s) at {effective_hours}h window close.")
-
-          gate_line = getattr(orch, "last_gate_summary", "") or ""
-          if not gate_line and hasattr(orch, "gate_telemetry") and hasattr(orch.gate_telemetry, "summary_line"):
-              try:
-                  gate_line = orch.gate_telemetry.summary_line(session_id)
-              except TypeError:
-                  gate_line = orch.gate_telemetry.summary_line()
-          if gate_line:
-              print(gate_line, flush=True)
-              session_notes.append(gate_line)
-
-          summary = summarize_session(orch, session_id=session_id, extra_notes=session_notes)
-          os.makedirs("data/reports", exist_ok=True)
-          eod_png_path = os.path.join("data", "reports", f"{session_id}_eod.png")
-          render_eod_png(summary, eod_png_path)
-
-          caption = (
-              f"Window Exit — {session_id} | {effective_hours}h (tf={timeframe}) | Trades: {summary['trades_taken']} | "
-              f"Cash Left: INR {summary['cash_left']:,.2f} | Net PnL: INR {summary['net_pnl']:+,.2f}"
-          )
-          if gate_line:
-              caption = f"{caption}\n{gate_line}"
-
-          sent_photo = send_telegram_photo(token, targets, eod_png_path, caption=caption)
-          if not sent_photo:
-              expiry_lines = format_positions_with_expiry(summary["open_positions"])
-              send_telegram_text(
-                  token,
-                  targets,
-                  caption + ("\nOpen: " + ", ".join(expiry_lines) if expiry_lines else "\nOpen: none"),
-              )
-          EOF
-
-      - name: Upload session EOD report artifact only
-        if: always()
-        uses: actions/upload-artifact@v6
-        with:
-          name: pulsar-eod-${{ github.run_id }}
-          path: data/reports
-          if-no-files-found: ignore
-          retention-days: 3
+                      f"[OPEN] {sym} ({
