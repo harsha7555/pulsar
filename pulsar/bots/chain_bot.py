@@ -134,6 +134,9 @@ class OptionContract:
     premium_inr: float
     bid_usd: float = 0.0
     ask_usd: float = 0.0
+    mark_usd: float = 0.0
+    lot_size: float = 1.0
+    quote_currency: str = "USD"
     spread_pct: float = 0.0
     delta: float = 0.0
     gamma: float = 0.0
@@ -166,6 +169,8 @@ class ChainBot:
         ref: datetime | None = None,
         live_bid_usd: float | None = None,
         live_ask_usd: float | None = None,
+        live_mark_usd: float | None = None,
+        lot_size: float = 1.0,
     ) -> OptionContract:
         c = coin.upper()
         opt = option_type.upper()
@@ -182,7 +187,9 @@ class ChainBot:
         symbol = f"{c}-{expiry_tag}-{int(strike) if strike >= 10 else strike}-{opt}"
 
         iv = min(1.40, max(0.40, (atr_pct / 100.0) * math.sqrt(96.0 * 365.0)))
-        prem_usd = self.reprice_usd(spot_usd, strike, expiry_dt, iv, opt, ref)
+        model_prem_usd = self.reprice_usd(spot_usd, strike, expiry_dt, iv, opt, ref)
+        mark_usd = float(live_mark_usd) if (live_mark_usd and live_mark_usd > 0) else model_prem_usd
+        prem_usd = mark_usd
         prem_inr = prem_usd * usd_inr_rate
 
         now = (ref or now_ist()).astimezone(IST)
@@ -207,6 +214,9 @@ class ChainBot:
             premium_inr=round(prem_inr, 2),
             bid_usd=bid_usd,
             ask_usd=ask_usd,
+            mark_usd=round(mark_usd, 2),
+            lot_size=float(lot_size or 1.0),
+            quote_currency="USD",
             spread_pct=spread_pct,
             delta=greeks["delta"],
             gamma=greeks["gamma"],
