@@ -121,6 +121,11 @@ class CoinDCXFeed:
                 )
         return quotes, None
 
+    def fetch_option_book_quote(self, contract_or_sym: Any, ttl_seconds: float = 15.0) -> dict[str, Any]:
+        from pulsar.runtime_fixes import fetch_option_book_quote as _fetch_book
+
+        return _fetch_book(contract_or_sym, ttl_seconds=ttl_seconds)
+
     def fetch_option_chain_snapshot(self, coin: str, spot_usd: float) -> dict[str, Any]:
         """Safe normalized OI/chain snapshot (CoinDCX public ticker lacks full option Greeks)."""
         return {
