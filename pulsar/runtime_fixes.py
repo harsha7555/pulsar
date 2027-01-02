@@ -11,6 +11,7 @@ import requests
 from PIL import Image, ImageDraw, ImageFont
 
 CANDLES_URL = "https://public.coindcx.com/market_data/candles/"
+OPTIONS_TICKERS_URL = "https://public.coindcx.com/market_data/v3/options/tickers"
 DEFAULT_PAIRS = {
     "BTC": "B-BTC_USDT",
     "ETH": "B-ETH_USDT",
@@ -19,6 +20,7 @@ DEFAULT_PAIRS = {
 EXPIRY_RE = re.compile(r"-(\d{2}[A-Z]{3}\d{2})-")
 SYMBOL_RE = re.compile(r"contract_symbol='([^']+)'")
 STALE_TS_MS = 1766788200000
+_OPTIONS_CACHE: dict[str, Any] = {"ts": 0.0, "rows": []}
 
 
 def _trade_field(trade: Any, *names: str, default: Any = None) -> Any:
@@ -109,6 +111,78 @@ def format_expiry_tag(contract: Any) -> str:
     if info["hours_left"] is None:
         return f"{symbol} (exp: {info['expiry_iso']})"
     return f"{symbol} (exp: {info['expiry_iso']}, {info['hours_left']:.1f}h)"
+
+
+def _norm_sym(sym: str) -> str:
+    return re.sub(r"[^A-Z0-9]", "", str(sym or "").upper())
+
+
+def fetch_option_book_quote(contract_or_sym: Any, ttl_seconds: float = 15.0) -> dict[str, Any]:
+    """Best-effort CoinDCX options ticker lookup returning best_bid, best_ask, mark, and lot_size."""
+    symbol = extract_contract_symbol(contract_or_sym)
+    target = _norm_sym(symbol)
+    now = time.monotonic()
+
+    rows = _OPTIONS_CACHE.get("rows") or []
+    if (now - float(_OPTIONS_CACHE.get("ts") or 0.0)) > ttl_seconds or not rows:
+        try:
+            resp = requests.get(OPTIONS_TICKERS_URL, timeout=6.0)
+            if resp.ok:
+                payload = resp.json()
+                fetched = payload if isinstance(payload, list) else payload.get("data") or payload.get("tickers") or []
+                if isinstance(fetched, list) and fetched:
+                    rows = fetched
+                    _OPTIONS_CACHE["rows"] = rows
+                    _OPTIONS_CACHE["ts"] = now
+        except Exception:
+            pass
+
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        raw_sym = (
+            row.get("instrument_name")
+            or row.get("contract_symbol")
+            or row.get("symbol")
+            or row.get("pair")
+            or ""
+        )
+        if _norm_sym(raw_sym) != target:
+            continue
+
+        def _f(*keys: str) -> float:
+            for k in keys:
+                v = row.get(k)
+                if v is not None and v != "":
+                    try:
+                        val = float(v)
+                        if val > 0:
+                            return val
+                    except (TypeError, ValueError):
+                        pass
+            return 0.0
+
+        bid = _f("best_bid", "bid_price", "bid", "buy_price")
+        ask = _f("best_ask", "ask_price", "ask", "sell_price")
+        mark = _f("mark_price", "mark", "last_price", "ltp")
+        lot = _f("lot_size", "contract_size", "min_qty", "qty_step") or 1.0
+        return {
+            "symbol": symbol,
+            "best_bid_usd": bid,
+            "best_ask_usd": ask,
+            "mark_usd": mark,
+            "lot_size": lot,
+            "source": "coindcx_book",
+        }
+
+    return {
+        "symbol": symbol,
+        "best_bid_usd": 0.0,
+        "best_ask_usd": 0.0,
+        "mark_usd": 0.0,
+        "lot_size": 0.0,
+        "source": "fallback",
+    }
 
 
 def fetch_live_candles_with_retry(
@@ -266,7 +340,15 @@ def auto_close_open_positions(
             else (getattr(pos, "quantity", 1.0) or getattr(pos, "lots", 1.0) or 1.0)
         )
 
-        mark_prem = float(exec_bot.current_premium_inr(pos, spot_ltp, usd_inr_rate)) if (has_premium_fn and spot_ltp is not None) else entry_prem
+        book = fetch_option_book_quote(symbol)
+        if book.get("best_bid_usd", 0.0) > 0:
+            mark_prem = round(float(book["best_bid_usd"]) * usd_inr_rate, 2)
+        elif isinstance(pos, dict) and float(pos.get("mark_premium_inr") or 0.0) > 0:
+            mark_prem = float(pos["mark_premium_inr"])
+        elif has_premium_fn and spot_ltp is not None:
+            mark_prem = float(exec_bot.current_premium_inr(pos, spot_ltp, usd_inr_rate))
+        else:
+            mark_prem = entry_prem
 
         if has_close_fn:
             try:
