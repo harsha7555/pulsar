@@ -327,6 +327,7 @@ jobs:
                   self.orch_ref = None
                   self.session_tag = "PULSAR"
                   self.suppress_close_png = False
+                  self._failed_symbols: dict[str, int] = {}
 
               def _reconcile_cash(self) -> None:
                   open_cost = sum(
@@ -364,21 +365,29 @@ jobs:
                   book = fetch_option_book_quote(sym)
                   ask_usd = float(book.get("best_ask_usd") or getattr(contract, "ask_usd", 0.0) or 0.0)
                   raw_prem_usd = ask_usd if ask_usd > 0 else float(getattr(contract, "premium_usd", 0.0) or 0.0)
+                  if raw_prem_usd <= 0:
+                      self._failed_symbols[sym] = self._failed_symbols.get(sym, 0) + 1
+                      print(f"[Exec skipped] Missing/zero ask quote for {sym}", flush=True)
+                      return None
+
                   buy_mult = self._effective_book_slippage(book, self.entry_slippage_mult, self.max_spread_pct)
-                  prem_usd = round(raw_prem_usd * buy_mult, 6) if raw_prem_usd > 0 else 0.0
+                  prem_usd = round(raw_prem_usd * buy_mult, 6)
                   lot_size = float(book.get("lot_size") or getattr(contract, "lot_size", 1.0) or 1.0)
-                  unit_cost_inr = (prem_usd * usd_inr * lot_size) if prem_usd > 0 else 0.0
+                  if lot_size <= 0:
+                      lot_size = 1.0
+                  unit_cost_inr = prem_usd * usd_inr * lot_size
 
-                  if unit_cost_inr > 0:
-                      max_notional_budget = budget / (1.0 + self.fee_rate)
-                      qty = int(max_notional_budget // unit_cost_inr)
-                      if qty <= 0:
-                          return None
-                      notional = round(qty * unit_cost_inr, 2)
-                  else:
-                      qty = 1
-                      notional = round(budget / (1.0 + self.fee_rate), 2)
+                  max_notional_budget = budget / (1.0 + self.fee_rate)
+                  qty = int(max_notional_budget // unit_cost_inr) if unit_cost_inr > 0 else 0
+                  if qty <= 0:
+                      self._failed_symbols[sym] = self._failed_symbols.get(sym, 0) + 1
+                      print(
+                          f"[Exec skipped] Unit cost INR {unit_cost_inr:,.2f} exceeds budget INR {max_notional_budget:,.2f} for {sym}",
+                          flush=True,
+                      )
+                      return None
 
+                  notional = round(qty * unit_cost_inr, 2)
                   entry_fee = round(notional * self.fee_rate, 2)
                   total_cost = round(notional + entry_fee, 2)
                   if total_cost > self.cash_balance:
