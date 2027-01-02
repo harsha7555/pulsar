@@ -134,6 +134,7 @@ jobs:
           TRAIL_START_PCT = float(os.environ.get("PULSAR_TRAIL_START_PCT", "18.0") or "18.0")
           TRAIL_LOCK_PCT = float(os.environ.get("PULSAR_TRAIL_LOCK_PCT", "5.0") or "5.0")
           MAX_BOOK_AGE_SEC = float(os.environ.get("PULSAR_MAX_BOOK_AGE_SEC", "30") or "30")
+          BUDGET_COOLDOWN_SEC = float(os.environ.get("PULSAR_BUDGET_COOLDOWN_SEC", "300") or "300")
           VALID_TIMEFRAMES = {
               "1m": 60_000,
               "5m": 300_000,
@@ -316,8 +317,9 @@ jobs:
                   flush=True,
               )
 
-          def _fetch_fresh_book(sym: str, max_age_sec: float = MAX_BOOK_AGE_SEC) -> tuple[dict, bool]:
-              book = fetch_option_book_quote(sym) or {}
+          def _fetch_fresh_book(contract_or_sym, max_age_sec: float = MAX_BOOK_AGE_SEC) -> tuple[dict, bool]:
+              sym = extract_contract_symbol(contract_or_sym)
+              book = fetch_option_book_quote(contract_or_sym) or {}
               if not isinstance(book, dict):
                   _log_stale_book(sym, {}, "non_dict")
                   return {}, False
@@ -374,6 +376,7 @@ jobs:
                   self.session_tag = "PULSAR"
                   self.suppress_close_png = False
                   self._failed_symbols: dict[str, int] = {}
+                  self._budget_cooldown_until: dict[str, float] = {}
 
               def _reconcile_cash(self) -> None:
                   open_cost = sum(
@@ -401,6 +404,10 @@ jobs:
 
               def open_position(self, contract, spot_ltp, summary="", candles=(), allocation_inr=10000.0):
                   sym = getattr(contract, "contract_symbol", None) or str(contract)
+                  now_mono = time.monotonic()
+                  cooldown_until = self._budget_cooldown_until.get(sym, 0.0)
+                  if now_mono < cooldown_until:
+                      return None
                   budget = min(float(allocation_inr or 0.0), self.cash_balance)
                   if budget <= 0:
                       return None
@@ -408,9 +415,10 @@ jobs:
                   delta = float(getattr(contract, "delta", 0.5 if side == "CE" else -0.5) or 0.5)
                   usd_inr = float(getattr(getattr(self, "orch_ref", None), "usd_inr_rate", 85.0) or 85.0)
 
-                  book, is_fresh = _fetch_fresh_book(sym)
+                  book, is_fresh = _fetch_fresh_book(contract)
+                  book_src = str((book or {}).get("source") or "")
                   ask_usd = float(book.get("best_ask_usd") or 0.0) if is_fresh else 0.0
-                  quote_src = "BOOK_ASK"
+                  quote_src = "CONTRACT_BOOK" if book_src == "contract_book" else "BOOK_ASK"
                   if ask_usd <= 0:
                       ask_usd = float(getattr(contract, "ask_usd", 0.0) or getattr(contract, "premium_usd", 0.0) or 0.0)
                       quote_src = "STALE_BOOK_FALLBACK" if book else "CONTRACT_FALLBACK"
@@ -431,8 +439,10 @@ jobs:
                   qty = int(max_notional_budget // unit_cost_inr) if unit_cost_inr > 0 else 0
                   if qty <= 0:
                       self._failed_symbols[sym] = self._failed_symbols.get(sym, 0) + 1
+                      self._budget_cooldown_until[sym] = now_mono + BUDGET_COOLDOWN_SEC
                       print(
-                          f"[Exec skipped] Unit cost INR {unit_cost_inr:,.2f} exceeds budget INR {max_notional_budget:,.2f} for {sym}",
+                          f"[Exec skipped] Unit cost INR {unit_cost_inr:,.2f} exceeds budget INR {max_notional_budget:,.2f} "
+                          f"for {sym} (cooldown={BUDGET_COOLDOWN_SEC:.0f}s)",
                           flush=True,
                       )
                       return None
