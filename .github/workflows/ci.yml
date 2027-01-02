@@ -887,21 +887,7 @@ jobs:
               time.sleep(min(poll_seconds, rem))
 
           latest_quotes = getattr(orch, "latest_quotes", {}) or {}
-          orig_send_photo = runtime_fixes.send_telegram_photo
           orig_auto_close = runtime_fixes.auto_close_open_positions
-
-          if isinstance(exec_bot, _FallbackPaperExecBot):
-              exec_bot.suppress_close_png = True
-
-          def _silent_photo(*args, **kwargs):
-              return True
-
-          def _quiet_auto_close(orch_obj, quotes_obj, reason="SESSION_WINDOW_END"):
-              runtime_fixes.send_telegram_photo = _silent_photo
-              try:
-                  return orig_auto_close(orch_obj, quotes_obj, reason=reason)
-              finally:
-                  runtime_fixes.send_telegram_photo = orig_send_photo
 
           if exec_bot is not None:
               for sym, pos in list(normalize_positions_by_contract(exec_bot).items()):
@@ -919,11 +905,7 @@ jobs:
                       pos["mark_premium_inr"] = mark_val
                       pos["_mark_pre_slipped"] = True if spot_ltp > 0 else False
 
-          runtime_fixes.auto_close_open_positions = _quiet_auto_close
-          try:
-              closed_at_eod = runtime_fixes.auto_close_open_positions(orch, latest_quotes, reason="SESSION_WINDOW_END")
-          finally:
-              runtime_fixes.auto_close_open_positions = orig_auto_close
+          closed_at_eod = orig_auto_close(orch, latest_quotes, reason="SESSION_WINDOW_END")
 
           if closed_at_eod:
               session_notes.append(f"Closed {len(closed_at_eod)} open leg(s) at {effective_hours}h window close.")
