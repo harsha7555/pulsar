@@ -20,7 +20,7 @@ DEFAULT_PAIRS = {
 EXPIRY_RE = re.compile(r"-(\d{2}[A-Z]{3}\d{2})-")
 SYMBOL_RE = re.compile(r"contract_symbol='([^']+)'")
 STALE_TS_MS = 1766788200000
-_OPTIONS_CACHE: dict[str, Any] = {"ts": 0.0, "rows": []}
+_OPTIONS_CACHE: dict[str, Any] = {"ts": 0.0, "fetched_epoch": 0.0, "rows": []}
 
 
 def _trade_field(trade: Any, *names: str, default: Any = None) -> Any:
@@ -117,23 +117,51 @@ def _norm_sym(sym: str) -> str:
     return re.sub(r"[^A-Z0-9]", "", str(sym or "").upper())
 
 
+def _extract_row_ts_ms(row: dict[str, Any], fallback_ms: int) -> int:
+    for key in ("timestamp_ms", "ts_ms", "updated_at_ms", "timestamp", "ts", "time"):
+        raw = row.get(key)
+        if raw is None or raw == "":
+            continue
+        try:
+            val = float(raw)
+            if val <= 0:
+                continue
+            if val < 10_000_000_000:
+                val *= 1000.0
+            ts_int = int(val)
+            if ts_int != STALE_TS_MS:
+                return ts_int
+        except (TypeError, ValueError):
+            continue
+    return fallback_ms
+
+
 def fetch_option_book_quote(contract_or_sym: Any, ttl_seconds: float = 15.0) -> dict[str, Any]:
-    """Best-effort CoinDCX options ticker lookup returning best_bid, best_ask, mark, and lot_size."""
+    """Best-effort CoinDCX options ticker lookup returning best_bid, best_ask, mark, lot_size, and age."""
     symbol = extract_contract_symbol(contract_or_sym)
     target = _norm_sym(symbol)
-    now = time.monotonic()
+    now_mono = time.monotonic()
+    now_epoch = time.time()
+    now_ms = int(now_epoch * 1000)
 
     rows = _OPTIONS_CACHE.get("rows") or []
-    if (now - float(_OPTIONS_CACHE.get("ts") or 0.0)) > ttl_seconds or not rows:
+    fetched_epoch = float(_OPTIONS_CACHE.get("fetched_epoch") or now_epoch)
+    if (now_mono - float(_OPTIONS_CACHE.get("ts") or 0.0)) > ttl_seconds or not rows:
         try:
             resp = requests.get(OPTIONS_TICKERS_URL, timeout=6.0)
             if resp.ok:
                 payload = resp.json()
-                fetched = payload if isinstance(payload, list) else payload.get("data") or payload.get("tickers") or []
+                fetched = (
+                    payload
+                    if isinstance(payload, list)
+                    else (payload.get("data") or payload.get("tickers") or [] if isinstance(payload, dict) else [])
+                )
                 if isinstance(fetched, list) and fetched:
                     rows = fetched
+                    fetched_epoch = time.time()
                     _OPTIONS_CACHE["rows"] = rows
-                    _OPTIONS_CACHE["ts"] = now
+                    _OPTIONS_CACHE["fetched_epoch"] = fetched_epoch
+                    _OPTIONS_CACHE["ts"] = time.monotonic()
         except Exception:
             pass
 
@@ -153,26 +181,42 @@ def fetch_option_book_quote(contract_or_sym: Any, ttl_seconds: float = 15.0) -> 
         def _f(*keys: str) -> float:
             for k in keys:
                 v = row.get(k)
-                if v is not None and v != "":
-                    try:
-                        val = float(v)
-                        if val > 0:
-                            return val
-                    except (TypeError, ValueError):
-                        pass
+                if v is None or v == "":
+                    continue
+                if isinstance(v, dict):
+                    for sub_k in ("price", "rate", "value", "usd"):
+                        if v.get(sub_k) is not None:
+                            try:
+                                val = float(v[sub_k])
+                                if val > 0:
+                                    return val
+                            except (TypeError, ValueError):
+                                pass
+                    continue
+                try:
+                    val = float(v)
+                    if val > 0:
+                        return val
+                except (TypeError, ValueError):
+                    pass
             return 0.0
 
-        bid = _f("best_bid", "bid_price", "bid", "buy_price")
-        ask = _f("best_ask", "ask_price", "ask", "sell_price")
-        mark = _f("mark_price", "mark", "last_price", "ltp")
+        bid = _f("best_bid", "best_bid_price", "bid_price", "bid", "buy_price")
+        ask = _f("best_ask", "best_ask_price", "ask_price", "ask", "sell_price")
+        mark = _f("mark_price", "mark", "last_price", "ltp", "index_price")
         lot = _f("lot_size", "contract_size", "min_qty", "qty_step") or 1.0
+        ts_ms = _extract_row_ts_ms(row, int(fetched_epoch * 1000))
+        age_sec = max(0.0, round(now_epoch - (ts_ms / 1000.0), 2))
+        source = "coindcx_book" if (bid > 0.0 or ask > 0.0) else ("coindcx_mark_only" if mark > 0.0 else "empty_book")
         return {
             "symbol": symbol,
             "best_bid_usd": bid,
             "best_ask_usd": ask,
             "mark_usd": mark,
             "lot_size": lot,
-            "source": "coindcx_book",
+            "timestamp_ms": ts_ms,
+            "age_sec": age_sec,
+            "source": source,
         }
 
     return {
@@ -181,6 +225,8 @@ def fetch_option_book_quote(contract_or_sym: Any, ttl_seconds: float = 15.0) -> 
         "best_ask_usd": 0.0,
         "mark_usd": 0.0,
         "lot_size": 0.0,
+        "timestamp_ms": now_ms,
+        "age_sec": 0.0,
         "source": "fallback",
     }
 
