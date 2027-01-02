@@ -55,6 +55,10 @@ class DecisionConfig:
     tp_pct: float = 30.0
     fee_pct: float = 0.10
     gst_on_fee_pct: float = 18.0
+    post_sl_cooldown_sec: float = 900.0
+    max_hold_sec: float = 5400.0
+    trail_start_pct: float = 18.0
+    trail_lock_pct: float = 5.0
 
     def compute_trade_allocation(
         self,
