@@ -65,6 +65,9 @@ class ExecReporterBot:
         chain_bot: ChainBot,
         notifier: TelegramNotifier,
         storage: PulsarStorage,
+        entry_slippage_bps: float = 0.0,
+        exit_slippage_bps: float = 0.0,
+        max_spread_pct: float = 15.0,
     ) -> None:
         self.session_id = session_id
         self.started_ist = fmt_ist()
@@ -73,6 +76,9 @@ class ExecReporterBot:
         self.chain_bot = chain_bot
         self.notifier = notifier
         self.storage = storage
+        self.entry_slippage_bps = float(entry_slippage_bps or 0.0)
+        self.exit_slippage_bps = float(exit_slippage_bps or 0.0)
+        self.max_spread_pct = float(max_spread_pct or 15.0)
 
         self.cash_inr = cfg.pulsar.initial_capital_inr
         self.trades_taken = 0
@@ -91,6 +97,11 @@ class ExecReporterBot:
     def _fee_rate(self) -> float:
         base = self.cfg.pulsar.fee_pct / 100.0
         return base * (1.0 + self.cfg.pulsar.gst_on_fee_pct / 100.0)
+
+    @staticmethod
+    def _slip_mult(bps: float, side: str) -> float:
+        b = max(0.0, float(bps or 0.0)) / 10000.0
+        return (1.0 + b) if side.upper() == "BUY" else max(0.0, 1.0 - b)
 
     def _sync_session(self, ended_ist: str | None = None) -> None:
         self.storage.upsert_session(
@@ -140,7 +151,8 @@ class ExecReporterBot:
         if contract.coin in self.positions:
             raise ValueError(f"Position already open for {contract.coin}")
 
-        prem_inr = custom_premium_inr if (custom_premium_inr and custom_premium_inr > 0) else contract.premium_inr
+        base_prem_inr = custom_premium_inr if (custom_premium_inr and custom_premium_inr > 0) else contract.premium_inr
+        prem_inr = round(base_prem_inr * self._slip_mult(self.entry_slippage_bps, "BUY"), 2)
         if hasattr(self.cfg.pulsar, "compute_trade_allocation") and confidence is not None:
             votes = consensus_votes if consensus_votes is not None else self.cfg.pulsar.min_consensus_votes
             target_budget = self.cfg.pulsar.compute_trade_allocation(
@@ -213,7 +225,7 @@ class ExecReporterBot:
             iv=pos.contract.iv,
             option_type=pos.contract.option_type,
         )
-        return round(prem_usd * usd_inr_rate, 2)
+        return round(prem_usd * usd_inr_rate * self._slip_mult(self.exit_slippage_bps, "SELL"), 2)
 
     def close_position(
         self,
@@ -222,12 +234,18 @@ class ExecReporterBot:
         exit_reason: str,
         candles: Sequence[Candle] = (),
         exit_spot_usd: float | None = None,
+        pre_slipped: bool = False,
     ) -> ClosedOptionTrade:
         c = coin.upper()
         if c not in self.positions:
             raise ValueError(f"No open option position for {c}")
         pos = self.positions.pop(c)
-        proceeds = pos.qty * exit_premium_inr
+        effective_exit_prem = (
+            float(exit_premium_inr)
+            if pre_slipped
+            else round(float(exit_premium_inr) * self._slip_mult(self.exit_slippage_bps, "SELL"), 2)
+        )
+        proceeds = pos.qty * effective_exit_prem
         exit_fee = proceeds * self._fee_rate()
         self.cash_inr += proceeds - exit_fee
         self.total_fees_inr += exit_fee
@@ -242,7 +260,7 @@ class ExecReporterBot:
             contract=pos.contract,
             qty=pos.qty,
             entry_premium_inr=pos.entry_premium_inr,
-            exit_premium_inr=exit_premium_inr,
+            exit_premium_inr=effective_exit_prem,
             fees_inr=total_fees,
             net_pnl_inr=net_pnl,
             pnl_pct=pnl_pct,
@@ -297,6 +315,7 @@ class ExecReporterBot:
                         f"Stop-Loss Hit (<= INR {pos.sl_premium_inr:,.2f})",
                         candles_by_coin.get(coin, ()),
                         q.ltp,
+                        pre_slipped=True,
                     )
                 )
             elif mark_inr >= pos.tp_premium_inr:
@@ -307,6 +326,7 @@ class ExecReporterBot:
                         f"Target Hit (>= INR {pos.tp_premium_inr:,.2f})",
                         candles_by_coin.get(coin, ()),
                         q.ltp,
+                        pre_slipped=True,
                     )
                 )
         return exits
@@ -534,7 +554,14 @@ class ExecReporterBot:
                 pos = self.positions[coin]
                 q = quotes.get(coin)
                 mark = self.current_premium_inr(pos, q.ltp, usd_inr_rate) if q else pos.entry_premium_inr
-                self.close_position(coin, mark, "Session End Square-Off", candles_by_coin.get(coin, ()), q.ltp if q else None)
+                self.close_position(
+                    coin,
+                    mark,
+                    "Session End Square-Off",
+                    candles_by_coin.get(coin, ()),
+                    q.ltp if q else None,
+                    pre_slipped=True if q else False,
+                )
 
         self.status = "ENDED"
         self._sync_session(ended_ist=fmt_ist())
