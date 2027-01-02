@@ -34,16 +34,20 @@ def can_enter_trade(
     last_sl_ts: float = 0.0,
     cooldown_sec: float = 900.0,
     now_ts: float = 0.0,
+    require_live_book: bool = False,
 ) -> tuple[bool, str]:
-    bid = float((book or {}).get("best_bid_usd") or 0.0)
-    ask = float((book or {}).get("best_ask_usd") or 0.0)
-    if ask <= 0 or (bid > 0 and ask < bid):
-        return False, "bad_quote"
-    if bid > 0:
-        mid = (bid + ask) / 2.0
-        spread_pct = ((ask - bid) / mid) * 100.0 if mid > 0 else 999.0
-        if spread_pct > max_spread_pct:
-            return False, f"wide_spread:{spread_pct:.1f}%"
+    book = book or {}
+    bid = float(book.get("best_bid_usd") or 0.0)
+    ask = float(book.get("best_ask_usd") or 0.0)
+    has_quote = ("best_bid_usd" in book) or ("best_ask_usd" in book)
+    if has_quote or require_live_book:
+        if ask <= 0 or (bid > 0 and ask < bid):
+            return False, "bad_quote"
+        if bid > 0:
+            mid = (bid + ask) / 2.0
+            spread_pct = ((ask - bid) / mid) * 100.0 if mid > 0 else 999.0
+            if spread_pct > max_spread_pct:
+                return False, f"wide_spread:{spread_pct:.1f}%"
     if cooldown_sec > 0 and last_sl_ts > 0 and (now_ts - last_sl_ts) < cooldown_sec:
         return False, "post_sl_cooldown"
 
@@ -360,6 +364,7 @@ class PulsarOrchestrator:
         fee_rate = (fee_pct / 100.0) * (1.0 + gst_pct / 100.0)
         tp_pct = float(getattr(p_cfg, "tp_pct", 30.0) or 30.0)
 
+        is_fallback_exec = type(self.exec_bot).__name__ == "_FallbackPaperExecBot"
         allowed, gate_reason = can_enter_trade(
             coin=coin,
             contract_sym=symbol,
@@ -373,6 +378,7 @@ class PulsarOrchestrator:
             last_sl_ts=self._last_sl_ts_by_coin.get(coin, 0.0),
             cooldown_sec=self._post_sl_cooldown_sec,
             now_ts=time.time(),
+            require_live_book=is_fallback_exec,
         )
         if not allowed:
             self.gate_telemetry.record("blocked_contract", f"gate:{coin}:{gate_reason}")
