@@ -23,6 +23,7 @@ SYMBOL_RE = re.compile(r"contract_symbol='([^']+)'")
 STALE_TS_MS = 1766788200000
 _OPTIONS_CACHE: dict[str, Any] = {"ts": 0.0, "fetched_epoch": 0.0, "rows": [], "logged_sample": False}
 _DEPTH_CACHE: dict[str, tuple[float, float, float]] = {}
+_CONTRACT_QUOTE_CACHE: dict[str, dict[str, float]] = {}
 
 
 def _trade_field(trade: Any, *names: str, default: Any = None) -> Any:
@@ -83,11 +84,46 @@ def _extract_contract_quotes(contract_or_sym: Any) -> tuple[float, float, float,
                 continue
         return 0.0
 
-    bid = _num(contract_or_sym, ("bid_usd", "best_bid_usd", "best_bid"))
-    ask = _num(contract_or_sym, ("ask_usd", "best_ask_usd", "best_ask", "premium_usd"))
-    mark = _num(contract_or_sym, ("mark_usd", "mark_price", "premium_usd"))
+    bid = _num(contract_or_sym, ("bid_usd", "best_bid_usd", "best_bid", "last_bid_usd"))
+    ask = _num(contract_or_sym, ("ask_usd", "best_ask_usd", "best_ask", "last_ask_usd", "premium_usd"))
+    mark = _num(contract_or_sym, ("mark_usd", "mark_price", "last_mark_usd", "premium_usd"))
     lot = _num(contract_or_sym, ("lot_size", "contract_size"))
     return bid, ask, mark, lot
+
+
+def cache_contract_quote(
+    contract_or_sym: Any,
+    bid_usd: float | None = None,
+    ask_usd: float | None = None,
+    mark_usd: float | None = None,
+    lot_size: float | None = None,
+) -> dict[str, float]:
+    """Save the latest non-zero bid/ask/mark/lot_size per contract symbol for exit mark lookups."""
+    symbol = extract_contract_symbol(contract_or_sym)
+    if not symbol:
+        return {}
+    c_bid, c_ask, c_mark, c_lot = _extract_contract_quotes(contract_or_sym)
+    prev = _CONTRACT_QUOTE_CACHE.get(symbol, {})
+    bid = float(bid_usd or 0.0) or c_bid or float(prev.get("best_bid_usd") or 0.0)
+    ask = float(ask_usd or 0.0) or c_ask or float(prev.get("best_ask_usd") or 0.0)
+    mark = float(mark_usd or 0.0) or c_mark or float(prev.get("mark_usd") or 0.0)
+    lot = float(lot_size or 0.0) or c_lot or float(prev.get("lot_size") or 0.0) or 1.0
+    if bid > 0.0 or ask > 0.0 or mark > 0.0:
+        entry = {
+            "best_bid_usd": bid,
+            "best_ask_usd": ask,
+            "mark_usd": mark,
+            "lot_size": lot,
+            "timestamp_ms": float(int(time.time() * 1000)),
+        }
+        _CONTRACT_QUOTE_CACHE[symbol] = entry
+        return entry
+    return prev
+
+
+def get_cached_contract_quote(contract_or_sym: Any) -> dict[str, float]:
+    symbol = extract_contract_symbol(contract_or_sym)
+    return dict(_CONTRACT_QUOTE_CACHE.get(symbol, {})) if symbol else {}
 
 
 def _load_font(size: int) -> ImageFont.ImageFont:
@@ -226,10 +262,18 @@ def _fetch_depth_bid_ask(symbol: str, ttl_seconds: float = 15.0) -> tuple[float,
 
 
 def fetch_option_book_quote(contract_or_sym: Any, ttl_seconds: float = 15.0) -> dict[str, Any]:
-    """CoinDCX options ticker + depth lookup with OptionContract in-memory quote fallback."""
+    """CoinDCX options ticker + depth lookup with OptionContract and cached quote fallback."""
     symbol = extract_contract_symbol(contract_or_sym)
     target = _norm_sym(symbol)
     c_bid, c_ask, c_mark, c_lot = _extract_contract_quotes(contract_or_sym)
+    if c_bid > 0.0 or c_ask > 0.0 or c_mark > 0.0:
+        cache_contract_quote(symbol, bid_usd=c_bid, ask_usd=c_ask, mark_usd=c_mark, lot_size=c_lot)
+    cached_q = _CONTRACT_QUOTE_CACHE.get(symbol, {})
+    fb_bid = c_bid or float(cached_q.get("best_bid_usd") or 0.0)
+    fb_ask = c_ask or float(cached_q.get("best_ask_usd") or 0.0)
+    fb_mark = c_mark or float(cached_q.get("mark_usd") or 0.0)
+    fb_lot = c_lot or float(cached_q.get("lot_size") or 0.0)
+
     now_mono = time.monotonic()
     now_epoch = time.time()
     now_ms = int(now_epoch * 1000)
@@ -302,7 +346,7 @@ def fetch_option_book_quote(contract_or_sym: Any, ttl_seconds: float = 15.0) -> 
         bid = _f("best_bid", "best_bid_price", "bid_price", "bid", "buy_price")
         ask = _f("best_ask", "best_ask_price", "ask_price", "ask", "sell_price")
         mark = _f("mark_price", "mark", "last_price", "ltp", "index_price")
-        lot = _f("lot_size", "contract_size", "min_qty", "qty_step") or c_lot or 1.0
+        lot = _f("lot_size", "contract_size", "min_qty", "qty_step") or fb_lot or 1.0
         ts_ms = _extract_row_ts_ms(row, int(fetched_epoch * 1000))
         age_sec = max(0.0, round(now_epoch - (ts_ms / 1000.0), 2))
 
@@ -313,18 +357,21 @@ def fetch_option_book_quote(contract_or_sym: Any, ttl_seconds: float = 15.0) -> 
                 bid = depth_bid
                 ask = depth_ask
                 source = "coindcx_orderbook"
-            elif c_bid > 0.0 or c_ask > 0.0:
-                bid = c_bid
-                ask = c_ask if c_ask > 0.0 else mark
-                mark = mark or c_mark
+            elif fb_bid > 0.0 or fb_ask > 0.0:
+                bid = fb_bid
+                ask = fb_ask if fb_ask > 0.0 else fb_mark
+                mark = mark or fb_mark
                 source = "contract_book"
             elif mark > 0.0:
                 source = "coindcx_mark_only"
-            elif c_mark > 0.0:
-                mark = c_mark
+            elif fb_mark > 0.0:
+                mark = fb_mark
                 source = "contract_mark_only"
             else:
                 source = "empty_book"
+
+        if bid > 0.0 or ask > 0.0 or mark > 0.0:
+            cache_contract_quote(symbol, bid_usd=bid, ask_usd=ask, mark_usd=mark, lot_size=lot)
 
         return {
             "symbol": symbol,
@@ -337,13 +384,13 @@ def fetch_option_book_quote(contract_or_sym: Any, ttl_seconds: float = 15.0) -> 
             "source": source,
         }
 
-    if c_bid > 0.0 or c_ask > 0.0 or c_mark > 0.0:
+    if fb_bid > 0.0 or fb_ask > 0.0 or fb_mark > 0.0:
         return {
             "symbol": symbol,
-            "best_bid_usd": c_bid,
-            "best_ask_usd": c_ask if c_ask > 0.0 else c_mark,
-            "mark_usd": c_mark or c_ask,
-            "lot_size": c_lot or 1.0,
+            "best_bid_usd": fb_bid,
+            "best_ask_usd": fb_ask if fb_ask > 0.0 else fb_mark,
+            "mark_usd": fb_mark or fb_ask,
+            "lot_size": fb_lot or 1.0,
             "timestamp_ms": now_ms,
             "age_sec": 0.0,
             "source": "contract_book",
