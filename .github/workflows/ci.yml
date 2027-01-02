@@ -110,6 +110,7 @@ jobs:
 
           from pulsar.config import PulsarConfig
           from pulsar.orchestrator import PulsarOrchestrator
+          from pulsar.png_card import CardData, render_card_png
           import pulsar.runtime_fixes as runtime_fixes
           from pulsar.runtime_fixes import (
               auto_close_open_positions,
@@ -212,14 +213,82 @@ jobs:
                               break
               return None
 
-          def _send_event_png(tag: str, caption: str, orch_obj, session_tag: str, notes: list[str]) -> None:
+          def _send_event_png(
+              tag: str,
+              caption: str,
+              orch_obj,
+              session_tag: str,
+              notes: list[str],
+              event_meta: dict | None = None,
+          ) -> None:
               if not token or not targets:
                   return
               try:
-                  snap = summarize_session(orch_obj, session_id=session_tag, extra_notes=notes)
                   os.makedirs("data/reports", exist_ok=True)
                   png_path = os.path.join("data", "reports", f"{session_tag}_{tag.lower()}_{int(time.time())}.png")
-                  render_eod_png(snap, png_path)
+                  meta = event_meta or {}
+                  sym = str(meta.get("contract") or "BTC-01JAN27-49500-CE")
+                  coin = str(meta.get("coin") or (sym.split("-")[0] if "-" in sym else sym)).upper()
+                  side = str(meta.get("side") or ("PE" if sym.endswith("-PE") else "CE")).upper()
+                  candles = (getattr(orch_obj, "latest_candles", {}) or {}).get(coin, [])
+                  ts_now = datetime.now(ist).strftime("%Y-%m-%d %H:%M:%S IST")
+                  max_trades = int(getattr(getattr(cfg, "pulsar", None), "max_trades_per_session", 10) or 10)
+                  trades_taken = int(getattr(getattr(orch_obj, "exec_bot", None), "trades_taken", 0) or 0)
+                  cash_left = float(
+                      getattr(getattr(orch_obj, "exec_bot", None), "cash_balance", 0.0)
+                      or getattr(getattr(orch_obj, "exec_bot", None), "cash_inr", 0.0)
+                      or 0.0
+                  )
+
+                  if tag.upper() == "CLOSE":
+                      pnl_val = float(meta.get("pnl_inr", 0.0) or 0.0)
+                      exit_prem = float(meta.get("exit_prem_inr", 0.0) or 0.0)
+                      fees_val = float(meta.get("fees_inr", 0.0) or 0.0)
+                      qty_val = float(meta.get("quantity", 0.0) or 0.0)
+                      card = CardData(
+                          contract=sym,
+                          contract_label=sym,
+                          coin=coin,
+                          side=side,
+                          badge=f"{side} CLOSED",
+                          title=f"CLOSED {sym}",
+                          subtitle=str(meta.get("reason") or "CLOSED"),
+                          trade_idx=f"{trades_taken}/{max_trades}",
+                          timestamp_ist=ts_now,
+                          premium_inr=exit_prem,
+                          quantity=qty_val,
+                          cost_text=f"INR {fees_val:,.2f}",
+                          cash_left_inr=cash_left,
+                          pnl_inr=pnl_val,
+                          exit_price=float(meta.get("spot_ltp") or 0.0) or None,
+                          candles=candles,
+                      )
+                  else:
+                      entry_prem = float(meta.get("entry_prem_inr", 0.0) or 0.0)
+                      entry_fee = float(meta.get("entry_fee_inr", 0.0) or 0.0)
+                      qty_val = float(meta.get("quantity", 0.0) or 0.0)
+                      sl_prem = entry_prem * (1.0 - SL_PCT / 100.0)
+                      tp_prem = entry_prem * (1.0 + TP_PCT / 100.0)
+                      card = CardData(
+                          contract=sym,
+                          contract_label=sym,
+                          coin=coin,
+                          side=side,
+                          badge=f"BUY {side} {trades_taken}/{max_trades}",
+                          title=f"TAKEN: {sym}",
+                          subtitle=str(meta.get("summary") or f"OPTIONS BUY {side}"),
+                          trade_idx=f"{trades_taken}/{max_trades}",
+                          timestamp_ist=ts_now,
+                          premium_inr=entry_prem,
+                          quantity=qty_val,
+                          sl_tp_text=f"{sl_prem:,.1f} / {tp_prem:,.1f}",
+                          cost_text=f"INR {entry_prem:,.2f} (+{entry_fee:.2f})",
+                          cash_left_inr=cash_left,
+                          entry_price=float(meta.get("spot_ltp") or 0.0) or None,
+                          candles=candles,
+                      )
+
+                  render_card_png(card, png_path)
                   if not send_telegram_photo(token, targets, png_path, caption=caption):
                       send_telegram_text(token, targets, caption)
               except Exception as exc:
@@ -307,8 +376,18 @@ jobs:
                       f"| cost=INR {total_cost:,.2f} (fee={entry_fee:.2f}) | cash=INR {self.cash_balance:,.2f} | tf={timeframe}"
                   )
                   print(msg, flush=True)
+                  meta = {
+                      "contract": sym,
+                      "coin": sym.split("-")[0] if "-" in sym else sym,
+                      "side": side,
+                      "quantity": float(qty),
+                      "entry_prem_inr": notional,
+                      "entry_fee_inr": entry_fee,
+                      "spot_ltp": float(spot_ltp),
+                      "summary": str(summary),
+                  }
                   if self.orch_ref is not None:
-                      _send_event_png("OPEN", msg, self.orch_ref, self.session_tag, [msg])
+                      _send_event_png("OPEN", msg, self.orch_ref, self.session_tag, [msg], event_meta=meta)
                   else:
                       send_telegram_text(token, targets, msg)
                   return pos
@@ -371,10 +450,20 @@ jobs:
                       f"| PnL=INR {pnl:+,.2f} | cash=INR {self.cash_balance:,.2f}"
                   )
                   print(msg, flush=True)
+                  meta = {
+                      "contract": key,
+                      "coin": key.split("-")[0] if "-" in key else key,
+                      "side": str(pos.get("side") or ("PE" if key.endswith("-PE") else "CE")).upper(),
+                      "quantity": float(pos.get("quantity") or 0.0),
+                      "exit_prem_inr": net_proceeds,
+                      "fees_inr": round(entry_fee + exit_fee, 2),
+                      "pnl_inr": pnl,
+                      "reason": str(reason),
+                  }
                   if self.suppress_close_png:
                       send_telegram_text(token, targets, msg)
                   elif self.orch_ref is not None:
-                      _send_event_png("CLOSE", msg, self.orch_ref, self.session_tag, [msg])
+                      _send_event_png("CLOSE", msg, self.orch_ref, self.session_tag, [msg], event_meta=meta)
                   else:
                       send_telegram_text(token, targets, msg)
                   return rec
