@@ -8,8 +8,8 @@ on:
         required: true
         default: "0.5"
       timeframe:
-        description: "Candle timeframe: 1m, 5m, or 15m"
-        required: false
+        description: "Candle timeframe: 1m, 5m, 15m, 30m, 1h, 2h, 4h"
+        required: true
         default: "5m"
       poll_seconds:
         description: "Seconds between loop cycles"
@@ -79,6 +79,7 @@ jobs:
       - name: Run Pulsar paper trading bot (window-bound 0.5h-6h)
         env:
           PYTHONUNBUFFERED: "1"
+          TZ: "Asia/Kolkata"
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_GROUP_ID: ${{ secrets.TELEGRAM_GROUP_ID }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
@@ -95,6 +96,8 @@ jobs:
           import os
           import sys
           import time
+          from datetime import datetime, timezone
+          from zoneinfo import ZoneInfo
 
           if hasattr(sys.stdout, "reconfigure"):
               sys.stdout.reconfigure(line_buffering=True)
@@ -107,10 +110,10 @@ jobs:
 
           from pulsar.config import PulsarConfig
           from pulsar.orchestrator import PulsarOrchestrator
+          import pulsar.runtime_fixes as runtime_fixes
           from pulsar.runtime_fixes import (
               auto_close_open_positions,
               extract_contract_symbol,
-              fetch_live_candles_with_retry,
               format_positions_with_expiry,
               normalize_positions_by_contract,
               render_eod_png,
@@ -122,6 +125,25 @@ jobs:
           SYMBOLS = ("BTC", "ETH", "SOL")
           SL_PCT = 20.0
           TP_PCT = 30.0
+          VALID_TIMEFRAMES = {
+              "1m": 60_000,
+              "5m": 300_000,
+              "15m": 900_000,
+              "30m": 1_800_000,
+              "1h": 3_600_000,
+              "2h": 7_200_000,
+              "4h": 14_400_000,
+          }
+
+          raw_tf = (os.environ.get("TIMEFRAME", "5m") or "5m").strip().lower()
+          if raw_tf not in VALID_TIMEFRAMES:
+              raise ValueError(f"Unsupported TIMEFRAME={raw_tf!r}; expected one of {sorted(VALID_TIMEFRAMES)}")
+          timeframe = raw_tf
+          tf_ms = VALID_TIMEFRAMES[timeframe]
+
+          ist = ZoneInfo("Asia/Kolkata")
+          start_utc = datetime.now(timezone.utc)
+          start_ist = start_utc.astimezone(ist)
 
           token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
           targets = []
@@ -142,7 +164,6 @@ jobs:
               setattr(cfg.pulsar, "sl_pct", SL_PCT)
               setattr(cfg.pulsar, "tp_pct", TP_PCT)
 
-          timeframe = (os.environ.get("TIMEFRAME", "5m") or "5m").strip()
           if getattr(cfg, "universe", None) is not None and hasattr(cfg.universe, "timeframe"):
               setattr(cfg.universe, "timeframe", timeframe)
 
@@ -213,6 +234,7 @@ jobs:
                   self.closed_trades = []
                   self.orch_ref = None
                   self.session_tag = "PULSAR"
+                  self.suppress_close_png = False
 
               def open_position(self, contract, spot_ltp, summary="", candles=(), allocation_inr=10000.0):
                   sym = getattr(contract, "contract_symbol", None) or str(contract)
@@ -238,7 +260,7 @@ jobs:
                   self.positions[sym] = pos
                   msg = (
                       f"[OPEN] {sym} ({side}) @ spot={float(spot_ltp):.2f} | alloc=INR {alloc:,.2f} "
-                      f"| cash=INR {self.cash_balance:,.2f} | SL=-{SL_PCT:.0f}% TP=+{TP_PCT:.0f}%"
+                      f"| cash=INR {self.cash_balance:,.2f} | tf={timeframe} | SL=-{SL_PCT:.0f}% TP=+{TP_PCT:.0f}%"
                   )
                   print(msg, flush=True)
                   if self.orch_ref is not None:
@@ -272,18 +294,29 @@ jobs:
                       return None
                   pos = self.positions.pop(key)
                   cost = float(pos.get("total_cost_inr") or pos.get("entry_premium_inr") or 0.0)
-                  exit_val = float(mark_prem) if float(mark_prem or 0.0) > 0 else cost
+                  marked = float(pos.get("mark_premium_inr") or 0.0) if isinstance(pos, dict) else 0.0
+                  passed = float(mark_prem or 0.0)
+                  if passed > 0 and abs(passed - cost) > 1e-6:
+                      exit_val = passed
+                  elif marked > 0:
+                      exit_val = marked
+                  elif passed > 0:
+                      exit_val = passed
+                  else:
+                      exit_val = cost
                   pnl = round(exit_val - cost, 2)
                   self.cash_balance = round(self.cash_balance + max(0.0, exit_val), 2)
                   self.realized_pnl_inr = round(self.realized_pnl_inr + pnl, 2)
-                  rec = {"contract": key, "reason": reason, "pnl": pnl}
+                  rec = {"contract": key, "reason": reason, "pnl": pnl, "exit_value": exit_val}
                   self.closed_trades.append(rec)
                   msg = (
                       f"[CLOSE] {key} | {reason} | exit=INR {exit_val:,.2f} | PnL=INR {pnl:+,.2f} "
                       f"| cash=INR {self.cash_balance:,.2f}"
                   )
                   print(msg, flush=True)
-                  if self.orch_ref is not None:
+                  if self.suppress_close_png:
+                      send_telegram_text(token, targets, msg)
+                  elif self.orch_ref is not None:
                       _send_event_png("CLOSE", msg, self.orch_ref, self.session_tag, [msg])
                   else:
                       send_telegram_text(token, targets, msg)
@@ -346,11 +379,16 @@ jobs:
           if pulsar_bot is not None and getattr(orch, "pulsar", None) is None:
               orch.pulsar = pulsar_bot
 
-          session_id = getattr(orch, "session_id", f"PULSAR-{int(time.time())}")
+          session_id = getattr(orch, "session_id", f"PULSAR-{start_ist.strftime('%Y%m%d-%H%M%S')}")
           if isinstance(orch.exec_bot, _FallbackPaperExecBot):
               orch.exec_bot.orch_ref = orch
               orch.exec_bot.session_tag = session_id
 
+          print(
+              f"[TIMEFRAME-LOCK] start_ist={start_ist.strftime('%Y-%m-%d %H:%M:%S IST')} "
+              f"tf={timeframe} ({tf_ms}ms) poll={max(5, int(os.environ.get('POLL_SECONDS', '60') or '60'))}s",
+              flush=True,
+          )
           print(
               f"[PIPELINE-WIRING] scout={type(orch.scout_bot).__name__ if orch.scout_bot else 'None'} "
               f"alpha={type(orch.alpha_suite).__name__ if orch.alpha_suite else 'None'} "
@@ -376,12 +414,25 @@ jobs:
           effective_hours = min(requested_hours, 5.75)
           loop_seconds = effective_hours * 3600.0
           poll_seconds = max(5, int(os.environ.get("POLL_SECONDS", "60") or "60"))
-          deadline = time.monotonic() + loop_seconds
+          deadline_mono = time.monotonic() + loop_seconds
+          end_ist = datetime.fromtimestamp(start_utc.timestamp() + loop_seconds, tz=ist)
           session_notes = [
-              f"Window: requested {requested_hours}h, running {effective_hours}h on {timeframe} (SL={SL_PCT:.0f}%, TP={TP_PCT:.0f}%)."
+              f"Live window: {start_ist.strftime('%H:%M IST')} -> {end_ist.strftime('%H:%M IST')} ({effective_hours}h, tf={timeframe}, SL={SL_PCT:.0f}%, TP={TP_PCT:.0f}%)."
           ]
           if effective_hours < requested_hours:
               session_notes.append("Trimmed from 6.0h to 5.75h for safe EOD square-off before 6h runner limit.")
+
+          def _fetch_live_tf_candles(coin: str) -> list[dict]:
+              now_ms = int(time.time() * 1000)
+              max_age_ms = max(tf_ms * 4, 300_000)
+              bars = runtime_fixes.fetch_live_candles_with_retry(coin, interval=timeframe, limit=50, retries=2)
+              if not bars:
+                  return []
+              fresh = [b for b in bars if (now_ms - int(b.get("timestamp_ms", 0) or 0)) <= max_age_ms]
+              if not fresh:
+                  print(f"[LIVE-FEED] {coin} tf={timeframe} STALE latest_ts={bars[-1].get('timestamp_ms')} now_ms={now_ms}", flush=True)
+                  return []
+              return fresh
 
           def _refresh_all_symbols() -> dict:
               ts_map = getattr(orch, "last_candle_ts", None)
@@ -395,15 +446,21 @@ jobs:
 
               fetched = {}
               for coin in SYMBOLS:
-                  bars = fetch_live_candles_with_retry(coin, interval=timeframe, limit=50, retries=2)
+                  bars = _fetch_live_tf_candles(coin)
                   if bars:
                       ts_val = int(bars[-1]["timestamp_ms"])
-                      if ts_val == 1766788200000:
-                          ts_val = int(time.time() * 1000)
                       ts_map[coin] = ts_val
                       quotes[coin] = float(bars[-1]["close"])
                       fetched[coin] = bars
               return fetched
+
+          def _mark_value_inr(pos: dict | object, spot_ltp: float, cost: float) -> float:
+              usd_inr = float(getattr(orch, "usd_inr_rate", 85.0) or 85.0)
+              if callable(getattr(exec_bot, "current_premium_inr", None)):
+                  return float(exec_bot.current_premium_inr(pos, spot_ltp, usd_inr))
+              if callable(getattr(exec_bot, "estimate_mark_inr", None)) and isinstance(pos, dict):
+                  return float(exec_bot.estimate_mark_inr(pos, spot_ltp))
+              return cost
 
           def _enforce_sl_tp() -> None:
               if exec_bot is None:
@@ -412,7 +469,6 @@ jobs:
               if not positions:
                   return
               quotes = getattr(orch, "latest_quotes", {}) or {}
-              usd_inr = float(getattr(orch, "usd_inr_rate", 85.0) or 85.0)
               for sym, pos in list(positions.items()):
                   contract_sym = extract_contract_symbol(sym)
                   coin = contract_sym.split("-")[0].upper() if "-" in contract_sym else contract_sym.upper()
@@ -420,18 +476,14 @@ jobs:
                   spot_ltp = float(getattr(raw_q, "ltp", raw_q) or 0.0)
                   if spot_ltp <= 0:
                       continue
-                  if isinstance(pos, dict):
-                      cost = float(pos.get("total_cost_inr") or pos.get("entry_premium_inr") or 0.0)
-                  else:
-                      cost = float(getattr(pos, "total_cost_inr", 0.0) or getattr(pos, "entry_premium_inr", 0.0) or 0.0)
+                  cost = float(
+                      (pos.get("total_cost_inr") or pos.get("entry_premium_inr") or 0.0)
+                      if isinstance(pos, dict)
+                      else (getattr(pos, "total_cost_inr", 0.0) or getattr(pos, "entry_premium_inr", 0.0) or 0.0)
+                  )
                   if cost <= 0:
                       continue
-                  if callable(getattr(exec_bot, "current_premium_inr", None)):
-                      mark_val = float(exec_bot.current_premium_inr(pos, spot_ltp, usd_inr))
-                  elif callable(getattr(exec_bot, "estimate_mark_inr", None)) and isinstance(pos, dict):
-                      mark_val = float(exec_bot.estimate_mark_inr(pos, spot_ltp))
-                  else:
-                      continue
+                  mark_val = _mark_value_inr(pos, spot_ltp, cost)
                   pnl_pct = ((mark_val - cost) / cost) * 100.0
                   if pnl_pct <= -SL_PCT:
                       exec_bot.close_position(contract_sym, mark_val, f"SL_HIT ({pnl_pct:+.1f}%)")
@@ -439,14 +491,16 @@ jobs:
                       exec_bot.close_position(contract_sym, mark_val, f"TP_HIT ({pnl_pct:+.1f}%)")
 
           def _run_cycle() -> bool:
+              if getattr(cfg, "universe", None) is not None and hasattr(cfg.universe, "timeframe"):
+                  setattr(cfg.universe, "timeframe", timeframe)
               fetched = _refresh_all_symbols()
               if exec_bot is not None:
                   normalize_positions_by_contract(exec_bot)
               _enforce_sl_tp()
               if not fetched:
-                  print("[LIVE-FEED] Empty cycle; keeping SL/TP watch", flush=True)
+                  print(f"[LIVE-FEED] No fresh {timeframe} candles in this cycle; keeping SL/TP watch", flush=True)
                   if hasattr(orch, "gate_telemetry"):
-                      orch.gate_telemetry.record("no_chain", "empty_candles")
+                      orch.gate_telemetry.record("no_chain", "stale_or_empty_candles")
                   return True
               before_count = int(getattr(exec_bot, "trades_taken", 0) or 0) if exec_bot is not None else 0
               before_open = set(normalize_positions_by_contract(exec_bot).keys()) if exec_bot is not None else set()
@@ -461,10 +515,10 @@ jobs:
                       after_open = set(normalize_positions_by_contract(exec_bot).keys()) if exec_bot is not None else set()
                       if exec_bot is not None and not isinstance(exec_bot, _FallbackPaperExecBot):
                           for sym in sorted(after_open - before_open):
-                              msg = f"[OPEN] {sym} | session={session_id}"
+                              msg = f"[OPEN] {sym} | tf={timeframe} | session={session_id}"
                               _send_event_png("OPEN", msg, orch, session_id, [msg])
                           if after_count > before_count and not (after_open - before_open):
-                              msg = f"[OPEN] trade #{after_count} | session={session_id}"
+                              msg = f"[OPEN] trade #{after_count} | tf={timeframe} | session={session_id}"
                               _send_event_png("OPEN", msg, orch, session_id, [msg])
                       return True
               orch.run()
@@ -473,19 +527,58 @@ jobs:
           send_telegram_text(
               token,
               targets,
-              f"Pulsar FRESH {effective_hours}h (req {requested_hours}h, {timeframe}, SL {SL_PCT:.0f}% / TP {TP_PCT:.0f}%) started — {session_id}",
+              f"Pulsar FRESH {effective_hours}h (req {requested_hours}h, tf={timeframe}, "
+              f"{start_ist.strftime('%H:%M')}->{end_ist.strftime('%H:%M')} IST, SL {SL_PCT:.0f}% / TP {TP_PCT:.0f}%) started — {session_id}",
           )
 
-          while time.monotonic() < deadline and not getattr(orch, "stop_requested", False):
+          while time.monotonic() < deadline_mono and not getattr(orch, "stop_requested", False):
               if not _run_cycle():
                   break
-              rem = deadline - time.monotonic()
+              rem = deadline_mono - time.monotonic()
               if rem <= 0:
                   break
               time.sleep(min(poll_seconds, rem))
 
           latest_quotes = getattr(orch, "latest_quotes", {}) or {}
-          closed_at_eod = auto_close_open_positions(orch, latest_quotes, reason="SESSION_WINDOW_END")
+          orig_send_photo = runtime_fixes.send_telegram_photo
+          orig_auto_close = runtime_fixes.auto_close_open_positions
+
+          if isinstance(exec_bot, _FallbackPaperExecBot):
+              exec_bot.suppress_close_png = True
+
+          # Suppress per-leg PNG uploads inside runtime_fixes during batch EOD square-off
+          # so only the final EOD summary PNG is sent to Telegram.
+          def _silent_photo(*args, **kwargs):
+              return True
+
+          def _quiet_auto_close(orch_obj, quotes_obj, reason="SESSION_WINDOW_END"):
+              runtime_fixes.send_telegram_photo = _silent_photo
+              try:
+                  return orig_auto_close(orch_obj, quotes_obj, reason=reason)
+              finally:
+                  runtime_fixes.send_telegram_photo = orig_send_photo
+
+          if exec_bot is not None:
+              for sym, pos in list(normalize_positions_by_contract(exec_bot).items()):
+                  contract_sym = extract_contract_symbol(sym)
+                  coin = contract_sym.split("-")[0].upper() if "-" in contract_sym else contract_sym.upper()
+                  raw_q = latest_quotes.get(coin)
+                  spot_ltp = float(getattr(raw_q, "ltp", raw_q) or 0.0)
+                  cost = float(
+                      (pos.get("total_cost_inr") or pos.get("entry_premium_inr") or 0.0)
+                      if isinstance(pos, dict)
+                      else (getattr(pos, "total_cost_inr", 0.0) or getattr(pos, "entry_premium_inr", 0.0) or 0.0)
+                  )
+                  mark_val = _mark_value_inr(pos, spot_ltp, cost) if spot_ltp > 0 else cost
+                  if isinstance(pos, dict):
+                      pos["mark_premium_inr"] = mark_val
+
+          runtime_fixes.auto_close_open_positions = _quiet_auto_close
+          try:
+              closed_at_eod = runtime_fixes.auto_close_open_positions(orch, latest_quotes, reason="SESSION_WINDOW_END")
+          finally:
+              runtime_fixes.auto_close_open_positions = orig_auto_close
+
           if closed_at_eod:
               session_notes.append(f"Closed {len(closed_at_eod)} open leg(s) at {effective_hours}h window close.")
 
@@ -505,7 +598,7 @@ jobs:
           render_eod_png(summary, eod_png_path)
 
           caption = (
-              f"Window Exit — {session_id} | {effective_hours}h ({timeframe}) | Trades: {summary['trades_taken']} | "
+              f"Window Exit — {session_id} | {effective_hours}h (tf={timeframe}) | Trades: {summary['trades_taken']} | "
               f"Cash Left: INR {summary['cash_left']:,.2f} | Net PnL: INR {summary['net_pnl']:+,.2f}"
           )
           if gate_line:
