@@ -66,6 +66,30 @@ def extract_contract_symbol(contract_or_pos: Any) -> str:
     return text.upper()
 
 
+def _extract_contract_quotes(contract_or_sym: Any) -> tuple[float, float, float, float]:
+    if contract_or_sym is None or isinstance(contract_or_sym, str):
+        return 0.0, 0.0, 0.0, 0.0
+
+    def _num(obj: Any, keys: tuple[str, ...]) -> float:
+        for k in keys:
+            raw = obj.get(k) if isinstance(obj, dict) else getattr(obj, k, None)
+            if raw is None or raw == "":
+                continue
+            try:
+                val = float(raw)
+                if val > 0:
+                    return val
+            except (TypeError, ValueError):
+                continue
+        return 0.0
+
+    bid = _num(contract_or_sym, ("bid_usd", "best_bid_usd", "best_bid"))
+    ask = _num(contract_or_sym, ("ask_usd", "best_ask_usd", "best_ask", "premium_usd"))
+    mark = _num(contract_or_sym, ("mark_usd", "mark_price", "premium_usd"))
+    lot = _num(contract_or_sym, ("lot_size", "contract_size"))
+    return bid, ask, mark, lot
+
+
 def _load_font(size: int) -> ImageFont.ImageFont:
     candidates = (
         "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
@@ -202,9 +226,10 @@ def _fetch_depth_bid_ask(symbol: str, ttl_seconds: float = 15.0) -> tuple[float,
 
 
 def fetch_option_book_quote(contract_or_sym: Any, ttl_seconds: float = 15.0) -> dict[str, Any]:
-    """Best-effort CoinDCX options ticker + depth lookup returning best_bid, best_ask, mark, lot_size, and age."""
+    """CoinDCX options ticker + depth lookup with OptionContract in-memory quote fallback."""
     symbol = extract_contract_symbol(contract_or_sym)
     target = _norm_sym(symbol)
+    c_bid, c_ask, c_mark, c_lot = _extract_contract_quotes(contract_or_sym)
     now_mono = time.monotonic()
     now_epoch = time.time()
     now_ms = int(now_epoch * 1000)
@@ -277,7 +302,7 @@ def fetch_option_book_quote(contract_or_sym: Any, ttl_seconds: float = 15.0) -> 
         bid = _f("best_bid", "best_bid_price", "bid_price", "bid", "buy_price")
         ask = _f("best_ask", "best_ask_price", "ask_price", "ask", "sell_price")
         mark = _f("mark_price", "mark", "last_price", "ltp", "index_price")
-        lot = _f("lot_size", "contract_size", "min_qty", "qty_step") or 1.0
+        lot = _f("lot_size", "contract_size", "min_qty", "qty_step") or c_lot or 1.0
         ts_ms = _extract_row_ts_ms(row, int(fetched_epoch * 1000))
         age_sec = max(0.0, round(now_epoch - (ts_ms / 1000.0), 2))
 
@@ -288,8 +313,16 @@ def fetch_option_book_quote(contract_or_sym: Any, ttl_seconds: float = 15.0) -> 
                 bid = depth_bid
                 ask = depth_ask
                 source = "coindcx_orderbook"
+            elif c_bid > 0.0 or c_ask > 0.0:
+                bid = c_bid
+                ask = c_ask if c_ask > 0.0 else mark
+                mark = mark or c_mark
+                source = "contract_book"
             elif mark > 0.0:
                 source = "coindcx_mark_only"
+            elif c_mark > 0.0:
+                mark = c_mark
+                source = "contract_mark_only"
             else:
                 source = "empty_book"
 
@@ -302,6 +335,18 @@ def fetch_option_book_quote(contract_or_sym: Any, ttl_seconds: float = 15.0) -> 
             "timestamp_ms": ts_ms,
             "age_sec": age_sec,
             "source": source,
+        }
+
+    if c_bid > 0.0 or c_ask > 0.0 or c_mark > 0.0:
+        return {
+            "symbol": symbol,
+            "best_bid_usd": c_bid,
+            "best_ask_usd": c_ask if c_ask > 0.0 else c_mark,
+            "mark_usd": c_mark or c_ask,
+            "lot_size": c_lot or 1.0,
+            "timestamp_ms": now_ms,
+            "age_sec": 0.0,
+            "source": "contract_book",
         }
 
     return {
