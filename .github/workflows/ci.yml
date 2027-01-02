@@ -225,8 +225,11 @@ jobs:
                   print(f"[TELEGRAM] {tag} PNG ERROR -> {exc}", flush=True)
                   send_telegram_text(token, targets, caption)
 
+          init_cap = float(getattr(getattr(cfg, "pulsar", None), "initial_capital_inr", 100000.0) or 100000.0)
+
           class _FallbackPaperExecBot:
               def __init__(self, initial_capital_inr: float = 100000.0) -> None:
+                  self.initial_capital_inr = float(initial_capital_inr)
                   self.cash_balance = float(initial_capital_inr)
                   self.realized_pnl_inr = 0.0
                   self.trades_taken = 0
@@ -305,8 +308,15 @@ jobs:
                   else:
                       exit_val = cost
                   pnl = round(exit_val - cost, 2)
-                  self.cash_balance = round(self.cash_balance + max(0.0, exit_val), 2)
+                  # Exact cash conservation: initial_capital + sum(realized_pnl) - sum(open_cost)
                   self.realized_pnl_inr = round(self.realized_pnl_inr + pnl, 2)
+                  open_cost = sum(
+                      float(p.get("total_cost_inr") or p.get("entry_premium_inr") or 0.0)
+                      for p in self.positions.values()
+                      if isinstance(p, dict)
+                  )
+                  base_cap = float(getattr(self, "initial_capital_inr", init_cap) or init_cap)
+                  self.cash_balance = round(base_cap + self.realized_pnl_inr - open_cost, 2)
                   rec = {"contract": key, "reason": reason, "pnl": pnl, "exit_value": exit_val}
                   self.closed_trades.append(rec)
                   msg = (
@@ -322,7 +332,6 @@ jobs:
                       send_telegram_text(token, targets, msg)
                   return rec
 
-          init_cap = float(getattr(getattr(cfg, "pulsar", None), "initial_capital_inr", 100000.0) or 100000.0)
           scout_bot = _try_instantiate(
               ("pulsar.bots.scout_bot", "pulsar.scout_bot"),
               ("ScoutBot", "MarketScoutBot", "ScannerBot"),
@@ -406,6 +415,10 @@ jobs:
                   exec_bot.closed_trades.clear()
               if hasattr(exec_bot, "trades_taken"):
                   exec_bot.trades_taken = 0
+              if hasattr(exec_bot, "realized_pnl_inr"):
+                  exec_bot.realized_pnl_inr = 0.0
+              if hasattr(exec_bot, "initial_capital_inr"):
+                  exec_bot.initial_capital_inr = init_cap
               for attr in ("cash_balance", "cash_inr", "available_cash_inr"):
                   if hasattr(exec_bot, attr):
                       setattr(exec_bot, attr, init_cap)
