@@ -114,6 +114,7 @@ jobs:
           from pulsar.runtime_fixes import (
               auto_close_open_positions,
               extract_contract_symbol,
+              fetch_option_book_quote,
               format_positions_with_expiry,
               normalize_positions_by_contract,
               render_eod_png,
@@ -225,19 +226,33 @@ jobs:
                   print(f"[TELEGRAM] {tag} PNG ERROR -> {exc}", flush=True)
                   send_telegram_text(token, targets, caption)
 
-          init_cap = float(getattr(getattr(cfg, "pulsar", None), "initial_capital_inr", 100000.0) or 100000.0)
+          pulsar_cfg = getattr(cfg, "pulsar", None)
+          init_cap = float(getattr(pulsar_cfg, "initial_capital_inr", 100000.0) or 100000.0)
+          fee_pct = float(getattr(pulsar_cfg, "fee_pct", 0.05) or 0.05)
+          gst_on_fee_pct = float(getattr(pulsar_cfg, "gst_on_fee_pct", 18.0) or 18.0)
+          fee_rate = (fee_pct / 100.0) * (1.0 + gst_on_fee_pct / 100.0)
 
           class _FallbackPaperExecBot:
-              def __init__(self, initial_capital_inr: float = 100000.0) -> None:
+              def __init__(self, initial_capital_inr: float = 100000.0, fee_rate_val: float = 0.0) -> None:
                   self.initial_capital_inr = float(initial_capital_inr)
+                  self.fee_rate = float(fee_rate_val)
                   self.cash_balance = float(initial_capital_inr)
                   self.realized_pnl_inr = 0.0
+                  self.total_fees_inr = 0.0
                   self.trades_taken = 0
                   self.positions = {}
                   self.closed_trades = []
                   self.orch_ref = None
                   self.session_tag = "PULSAR"
                   self.suppress_close_png = False
+
+              def _reconcile_cash(self) -> None:
+                  open_cost = sum(
+                      float(p.get("total_cost_inr") or p.get("entry_premium_inr") or 0.0)
+                      for p in self.positions.values()
+                      if isinstance(p, dict)
+                  )
+                  self.cash_balance = round(self.initial_capital_inr + self.realized_pnl_inr - open_cost, 2)
 
               def open_position(self, contract, spot_ltp, summary="", candles=(), allocation_inr=10000.0):
                   sym = getattr(contract, "contract_symbol", None) or str(contract)
@@ -246,36 +261,50 @@ jobs:
                       return None
                   side = str(getattr(contract, "option_type", "") or ("PE" if sym.endswith("-PE") else "CE")).upper()
                   delta = float(getattr(contract, "delta", 0.5 if side == "CE" else -0.5) or 0.5)
-                  prem_usd = float(getattr(contract, "premium_usd", 0.0) or 0.0)
                   usd_inr = float(getattr(getattr(self, "orch_ref", None), "usd_inr_rate", 85.0) or 85.0)
-                  lot_size = float(getattr(contract, "lot_size", 1.0) or 1.0)
+
+                  book = fetch_option_book_quote(sym)
+                  ask_usd = float(book.get("best_ask_usd") or getattr(contract, "ask_usd", 0.0) or 0.0)
+                  prem_usd = ask_usd if ask_usd > 0 else float(getattr(contract, "premium_usd", 0.0) or 0.0)
+                  lot_size = float(book.get("lot_size") or getattr(contract, "lot_size", 1.0) or 1.0)
                   unit_cost_inr = (prem_usd * usd_inr * lot_size) if prem_usd > 0 else 0.0
+
                   if unit_cost_inr > 0:
-                      qty = int(budget // unit_cost_inr)
+                      max_notional_budget = budget / (1.0 + self.fee_rate)
+                      qty = int(max_notional_budget // unit_cost_inr)
                       if qty <= 0:
                           return None
-                      alloc = round(qty * unit_cost_inr, 2)
+                      notional = round(qty * unit_cost_inr, 2)
                   else:
                       qty = 1
-                      alloc = round(budget, 2)
-                  self.cash_balance = round(self.cash_balance - alloc, 2)
+                      notional = round(budget / (1.0 + self.fee_rate), 2)
+
+                  entry_fee = round(notional * self.fee_rate, 2)
+                  total_cost = round(notional + entry_fee, 2)
+                  if total_cost > self.cash_balance:
+                      return None
+
+                  self.total_fees_inr = round(self.total_fees_inr + entry_fee, 2)
                   self.trades_taken += 1
                   pos = {
                       "contract": sym,
                       "side": side,
                       "entry_spot": float(spot_ltp),
                       "entry_premium_usd": prem_usd,
-                      "entry_premium_inr": alloc,
-                      "total_cost_inr": alloc,
+                      "entry_premium_inr": notional,
+                      "entry_fee_inr": entry_fee,
+                      "total_cost_inr": total_cost,
                       "delta": delta,
                       "quantity": float(qty),
+                      "lot_size": lot_size,
                       "unit_cost_inr": unit_cost_inr,
                       "summary": str(summary),
                   }
                   self.positions[sym] = pos
+                  self._reconcile_cash()
                   msg = (
-                      f"[OPEN] {sym} ({side}) qty={qty} @ spot={float(spot_ltp):.2f} | alloc=INR {alloc:,.2f} "
-                      f"| cash=INR {self.cash_balance:,.2f} | tf={timeframe} | SL=-{SL_PCT:.0f}% TP=+{TP_PCT:.0f}%"
+                      f"[OPEN] {sym} ({side}) qty={qty} @ ask=${prem_usd:.2f} spot={float(spot_ltp):.2f} "
+                      f"| cost=INR {total_cost:,.2f} (fee={entry_fee:.2f}) | cash=INR {self.cash_balance:,.2f} | tf={timeframe}"
                   )
                   print(msg, flush=True)
                   if self.orch_ref is not None:
@@ -285,8 +314,16 @@ jobs:
                   return pos
 
               def estimate_mark_inr(self, pos: dict, spot_ltp: float) -> float:
+                  sym = pos.get("contract", "")
+                  usd_inr = float(getattr(getattr(self, "orch_ref", None), "usd_inr_rate", 85.0) or 85.0)
+                  qty = float(pos.get("quantity") or 1.0)
+                  lot_size = float(pos.get("lot_size") or 1.0)
+                  book = fetch_option_book_quote(sym)
+                  if book.get("best_bid_usd", 0.0) > 0:
+                      return round(float(book["best_bid_usd"]) * usd_inr * lot_size * qty, 2)
+
                   entry_spot = float(pos.get("entry_spot") or spot_ltp or 0.0)
-                  cost = float(pos.get("total_cost_inr") or pos.get("entry_premium_inr") or 0.0)
+                  cost = float(pos.get("entry_premium_inr") or pos.get("total_cost_inr") or 0.0)
                   entry_prem_usd = float(pos.get("entry_premium_usd") or 0.0)
                   delta = float(pos.get("delta") or (0.5 if pos.get("side") == "CE" else -0.5))
                   if entry_spot <= 0 or spot_ltp <= 0 or cost <= 0:
@@ -308,32 +345,30 @@ jobs:
                   if key is None:
                       return None
                   pos = self.positions.pop(key)
-                  cost = float(pos.get("total_cost_inr") or pos.get("entry_premium_inr") or 0.0)
+                  entry_cost = float(pos.get("total_cost_inr") or pos.get("entry_premium_inr") or 0.0)
+                  entry_fee = float(pos.get("entry_fee_inr") or 0.0)
                   marked = float(pos.get("mark_premium_inr") or 0.0) if isinstance(pos, dict) else 0.0
                   passed = float(mark_prem or 0.0)
-                  if passed > 0 and abs(passed - cost) > 1e-6:
-                      exit_val = passed
-                  elif marked > 0:
-                      exit_val = marked
-                  elif passed > 0:
-                      exit_val = passed
-                  else:
-                      exit_val = cost
-                  pnl = round(exit_val - cost, 2)
-                  # Exact cash conservation: initial_capital + sum(realized_pnl) - sum(open_cost)
+                  gross_proceeds = passed if passed > 0 else (marked if marked > 0 else entry_cost)
+                  exit_fee = round(gross_proceeds * self.fee_rate, 2)
+                  net_proceeds = round(gross_proceeds - exit_fee, 2)
+
+                  self.total_fees_inr = round(self.total_fees_inr + exit_fee, 2)
+                  pnl = round(net_proceeds - entry_cost, 2)
                   self.realized_pnl_inr = round(self.realized_pnl_inr + pnl, 2)
-                  open_cost = sum(
-                      float(p.get("total_cost_inr") or p.get("entry_premium_inr") or 0.0)
-                      for p in self.positions.values()
-                      if isinstance(p, dict)
-                  )
-                  base_cap = float(getattr(self, "initial_capital_inr", init_cap) or init_cap)
-                  self.cash_balance = round(base_cap + self.realized_pnl_inr - open_cost, 2)
-                  rec = {"contract": key, "reason": reason, "pnl": pnl, "exit_value": exit_val}
+                  self._reconcile_cash()
+
+                  rec = {
+                      "contract": key,
+                      "reason": reason,
+                      "pnl": pnl,
+                      "fees_inr": round(entry_fee + exit_fee, 2),
+                      "exit_value": net_proceeds,
+                  }
                   self.closed_trades.append(rec)
                   msg = (
-                      f"[CLOSE] {key} | {reason} | exit=INR {exit_val:,.2f} | PnL=INR {pnl:+,.2f} "
-                      f"| cash=INR {self.cash_balance:,.2f}"
+                      f"[CLOSE] {key} | {reason} | net_exit=INR {net_proceeds:,.2f} (fee={exit_fee:.2f}) "
+                      f"| PnL=INR {pnl:+,.2f} | cash=INR {self.cash_balance:,.2f}"
                   )
                   print(msg, flush=True)
                   if self.suppress_close_png:
@@ -366,7 +401,7 @@ jobs:
           )
           exec_source = "repo"
           if exec_bot is None:
-              exec_bot = _FallbackPaperExecBot(initial_capital_inr=init_cap)
+              exec_bot = _FallbackPaperExecBot(initial_capital_inr=init_cap, fee_rate_val=fee_rate)
               exec_source = "fallback"
 
           feed_bot = _try_instantiate(
@@ -415,7 +450,7 @@ jobs:
               f"alpha={type(orch.alpha_suite).__name__ if orch.alpha_suite else 'None'} "
               f"pulsar={type(orch.pulsar).__name__ if orch.pulsar else 'None'} "
               f"exec={type(orch.exec_bot).__name__}({exec_source}) "
-              f"SL={SL_PCT:.0f}% TP={TP_PCT:.0f}% targets={len(targets)}",
+              f"SL={SL_PCT:.0f}% TP={TP_PCT:.0f}% fee_rate={fee_rate*100:.4f}% targets={len(targets)}",
               flush=True,
           )
 
@@ -429,6 +464,8 @@ jobs:
                   exec_bot.trades_taken = 0
               if hasattr(exec_bot, "realized_pnl_inr"):
                   exec_bot.realized_pnl_inr = 0.0
+              if hasattr(exec_bot, "total_fees_inr"):
+                  exec_bot.total_fees_inr = 0.0
               if hasattr(exec_bot, "initial_capital_inr"):
                   exec_bot.initial_capital_inr = init_cap
               for attr in ("cash_balance", "cash_inr", "available_cash_inr"):
@@ -571,8 +608,6 @@ jobs:
           if isinstance(exec_bot, _FallbackPaperExecBot):
               exec_bot.suppress_close_png = True
 
-          # Suppress per-leg PNG uploads inside runtime_fixes during batch EOD square-off
-          # so only the final EOD summary PNG is sent to Telegram.
           def _silent_photo(*args, **kwargs):
               return True
 
