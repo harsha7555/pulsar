@@ -308,17 +308,28 @@ jobs:
           gst_on_fee_pct = float(getattr(pulsar_cfg, "gst_on_fee_pct", 18.0) or 18.0)
           fee_rate = (fee_pct / 100.0) * (1.0 + gst_on_fee_pct / 100.0)
 
+          def _log_stale_book(sym: str, book: dict, reason: str) -> None:
+              print(
+                  f"[BOOK-META] {sym} fresh=False reason={reason} age_sec={book.get('age_sec')} "
+                  f"ts={book.get('timestamp_ms') or book.get('ts_ms') or book.get('ts')} "
+                  f"bid={book.get('best_bid_usd')} ask={book.get('best_ask_usd')} keys={sorted(book.keys())}",
+                  flush=True,
+              )
+
           def _fetch_fresh_book(sym: str, max_age_sec: float = MAX_BOOK_AGE_SEC) -> tuple[dict, bool]:
               book = fetch_option_book_quote(sym) or {}
               if not isinstance(book, dict):
+                  _log_stale_book(sym, {}, "non_dict")
                   return {}, False
               age_raw = book.get("age_sec")
               if age_raw is not None:
                   try:
                       if float(age_raw) > max_age_sec:
+                          _log_stale_book(sym, book, "age_sec_exceeded")
                           return book, False
                   except Exception:
-                      pass
+                      _log_stale_book(sym, book, "age_sec_parse_error")
+                      return book, False
               ts_raw = book.get("timestamp_ms") or book.get("ts_ms") or book.get("ts")
               if ts_raw is not None:
                   try:
@@ -326,9 +337,13 @@ jobs:
                       if ts_val > 1e12:
                           ts_val /= 1000.0
                       if ts_val > 0 and (time.time() - ts_val) > max_age_sec:
+                          _log_stale_book(sym, book, "ts_exceeded")
                           return book, False
                   except Exception:
-                      pass
+                      _log_stale_book(sym, book, "ts_parse_error")
+                      return book, False
+              if float(book.get("best_ask_usd") or 0.0) <= 0.0 and float(book.get("best_bid_usd") or 0.0) <= 0.0:
+                  _log_stale_book(sym, book, "empty_quote")
               return book, True
 
           class _FallbackPaperExecBot:
