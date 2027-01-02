@@ -136,6 +136,7 @@ jobs:
           TRAIL_LOCK_PCT = float(os.environ.get("PULSAR_TRAIL_LOCK_PCT", "5.0") or "5.0")
           MAX_BOOK_AGE_SEC = float(os.environ.get("PULSAR_MAX_BOOK_AGE_SEC", "30") or "30")
           BUDGET_COOLDOWN_SEC = float(os.environ.get("PULSAR_BUDGET_COOLDOWN_SEC", "300") or "300")
+          MAX_CACHED_BID_AGE_SEC = float(os.environ.get("PULSAR_MAX_CACHED_BID_AGE_SEC", "900") or "900")
           VALID_TIMEFRAMES = {
               "1m": 60_000,
               "5m": 300_000,
@@ -458,6 +459,7 @@ jobs:
                   if total_cost > self.cash_balance:
                       return None
 
+                  now_ts = time.time()
                   self.total_fees_inr = round(self.total_fees_inr + entry_fee, 2)
                   self.trades_taken += 1
                   pos = {
@@ -470,6 +472,7 @@ jobs:
                       "entry_fee_inr": entry_fee,
                       "total_cost_inr": total_cost,
                       "last_bid_usd": bid_usd,
+                      "last_bid_ts": now_ts if bid_usd > 0 else 0.0,
                       "last_ask_usd": raw_prem_usd,
                       "last_mark_usd": mark_usd,
                       "delta": delta,
@@ -478,7 +481,7 @@ jobs:
                       "unit_cost_inr": unit_cost_inr,
                       "quote_src": quote_src,
                       "summary": str(summary),
-                      "opened_ts": time.time(),
+                      "opened_ts": now_ts,
                       "peak_pnl_pct": 0.0,
                   }
                   self.positions[sym] = pos
@@ -510,34 +513,64 @@ jobs:
                   usd_inr = float(getattr(getattr(self, "orch_ref", None), "usd_inr_rate", 85.0) or 85.0)
                   qty = float(pos.get("quantity") or 1.0)
                   lot_size = float(pos.get("lot_size") or 1.0)
+                  now_ts = time.time()
+
                   book, is_fresh = _fetch_fresh_book(sym)
                   book_src = str((book or {}).get("source") or "")
+                  entry_prem_usd = float(pos.get("entry_premium_usd") or pos.get("raw_ask_usd") or 0.0)
+                  entry_spot = float(pos.get("entry_spot") or spot_ltp or 0.0)
+                  cost = float(pos.get("entry_premium_inr") or pos.get("total_cost_inr") or 0.0)
+                  delta = float(pos.get("delta") or (0.5 if pos.get("side") == "CE" else -0.5))
+
+                  spot_adverse = False
+                  if entry_spot > 0 and spot_ltp > 0:
+                      move_pct = ((spot_ltp - entry_spot) / entry_spot) * 100.0
+                      spot_adverse = (move_pct <= -15.0) if pos.get("side") == "CE" else (move_pct >= 15.0)
+
+                  def _is_dust_bid(bid_val: float) -> bool:
+                      if bid_val <= 0.02:
+                          return True
+                      if entry_prem_usd > 0 and bid_val < (0.15 * entry_prem_usd) and not spot_adverse:
+                          return True
+                      return False
+
                   if is_fresh and float(book.get("best_bid_usd") or 0.0) > 0:
                       bid_usd = float(book["best_bid_usd"])
-                      pos["last_bid_usd"] = bid_usd
-                      if float(book.get("mark_usd") or 0.0) > 0:
-                          pos["last_mark_usd"] = float(book["mark_usd"])
-                      sell_mult = min(self.exit_slippage_mult, self._effective_book_slippage(book, 1.0, self.max_spread_pct))
-                      adj_bid = bid_usd * sell_mult
-                      pos["last_mark_src"] = "CONTRACT_BID" if book_src == "contract_book" else "BOOK_BID"
-                      return round(adj_bid * usd_inr * lot_size * qty, 2)
+                      if not _is_dust_bid(bid_usd):
+                          pos["last_bid_usd"] = bid_usd
+                          pos["last_bid_ts"] = now_ts
+                          if float(book.get("mark_usd") or 0.0) > 0:
+                              pos["last_mark_usd"] = float(book["mark_usd"])
+                          sell_mult = min(self.exit_slippage_mult, self._effective_book_slippage(book, 1.0, self.max_spread_pct))
+                          adj_bid = bid_usd * sell_mult
+                          pos["last_mark_src"] = "CONTRACT_BID" if book_src == "contract_book" else "BOOK_BID"
+                          return round(adj_bid * usd_inr * lot_size * qty, 2)
+                      print(
+                          f"[MARK-GUARD] Rejecting fresh dust bid=${bid_usd:.4f} for {sym} "
+                          f"(entry=${entry_prem_usd:.4f}, spot_adverse={spot_adverse})",
+                          flush=True,
+                      )
 
                   cached_bid = float(pos.get("last_bid_usd") or 0.0)
-                  if cached_bid > 0:
+                  bid_ts = float(pos.get("last_bid_ts") or 0.0)
+                  bid_age = (now_ts - bid_ts) if bid_ts > 0 else (MAX_CACHED_BID_AGE_SEC + 1.0)
+                  if cached_bid > 0 and bid_age <= MAX_CACHED_BID_AGE_SEC and not _is_dust_bid(cached_bid):
                       adj_bid = cached_bid * self.exit_slippage_mult
                       pos["last_mark_src"] = "CONTRACT_BID"
                       return round(adj_bid * usd_inr * lot_size * qty, 2)
+                  if cached_bid > 0:
+                      print(
+                          f"[MARK-GUARD] Skipping cached bid=${cached_bid:.4f} for {sym} "
+                          f"(age={bid_age:.0f}s, entry=${entry_prem_usd:.4f})",
+                          flush=True,
+                      )
 
                   cached_mark = float((book or {}).get("mark_usd") or pos.get("last_mark_usd") or 0.0)
-                  if cached_mark > 0:
+                  if cached_mark > 0 and not _is_dust_bid(cached_mark):
                       adj_mark = cached_mark * self.exit_slippage_mult
                       pos["last_mark_src"] = "CONTRACT_MARK"
                       return round(adj_mark * usd_inr * lot_size * qty, 2)
 
-                  entry_spot = float(pos.get("entry_spot") or spot_ltp or 0.0)
-                  cost = float(pos.get("entry_premium_inr") or pos.get("total_cost_inr") or 0.0)
-                  entry_prem_usd = float(pos.get("entry_premium_usd") or 0.0)
-                  delta = float(pos.get("delta") or (0.5 if pos.get("side") == "CE" else -0.5))
                   pos["last_mark_src"] = "DELTA_MARK"
                   if entry_spot <= 0 or spot_ltp <= 0 or cost <= 0:
                       return cost
