@@ -21,6 +21,40 @@ from pulsar.runtime_fixes import (
 )
 
 
+def can_enter_trade(
+    coin: str,
+    contract_sym: str,
+    book: dict,
+    allocation_inr: float,
+    fee_rate: float,
+    entry_slip_bps: float,
+    exit_slip_bps: float,
+    tp_pct: float,
+    max_spread_pct: float = 15.0,
+    last_sl_ts: float = 0.0,
+    cooldown_sec: float = 900.0,
+    now_ts: float = 0.0,
+) -> tuple[bool, str]:
+    bid = float((book or {}).get("best_bid_usd") or 0.0)
+    ask = float((book or {}).get("best_ask_usd") or 0.0)
+    if ask <= 0 or (bid > 0 and ask < bid):
+        return False, "bad_quote"
+    if bid > 0:
+        mid = (bid + ask) / 2.0
+        spread_pct = ((ask - bid) / mid) * 100.0 if mid > 0 else 999.0
+        if spread_pct > max_spread_pct:
+            return False, f"wide_spread:{spread_pct:.1f}%"
+    if cooldown_sec > 0 and last_sl_ts > 0 and (now_ts - last_sl_ts) < cooldown_sec:
+        return False, "post_sl_cooldown"
+
+    est_friction_pct = (entry_slip_bps + exit_slip_bps) / 100.0 + (fee_rate * 2.0 * 100.0)
+    if tp_pct < est_friction_pct * 2.0:
+        return False, f"friction_too_high:{est_friction_pct:.2f}%"
+    if allocation_inr <= 0:
+        return False, "zero_alloc"
+    return True, "ok"
+
+
 class PulsarOrchestrator:
     def __init__(
         self,
@@ -78,6 +112,11 @@ class PulsarOrchestrator:
         self.session_id: str = f"PULSAR-{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}"
         self.entered_contracts_this_cycle: set[str] = set()
         self.entered_coins_this_cycle: set[str] = set()
+        self._last_sl_ts_by_coin: dict[str, float] = {}
+        self._post_sl_cooldown_sec: float = float(
+            getattr(pulsar_cfg, "post_sl_cooldown_sec", 900.0) or 900.0
+        )
+        self._synced_sl_count: int = 0
         self.gate_telemetry = GateTelemetry()
         self.last_gate_summary: str = ""
 
@@ -93,6 +132,21 @@ class PulsarOrchestrator:
         if not sym:
             return ""
         return sym.split("-")[0].upper() if "-" in sym else sym
+
+    def _sync_sl_cooldowns(self) -> None:
+        closed = getattr(self.exec_bot, "closed_trades", None)
+        if not isinstance(closed, list):
+            return
+        now_ts = time.time()
+        for rec in closed[self._synced_sl_count :]:
+            if isinstance(rec, dict):
+                reason = str(rec.get("reason") or "").upper()
+                sym = str(rec.get("contract") or "")
+                if "SL_HIT" in reason and sym:
+                    coin = self._extract_coin(sym)
+                    if coin:
+                        self._last_sl_ts_by_coin[coin] = now_ts
+        self._synced_sl_count = len(closed)
 
     def _open_contract_set(self) -> set[str]:
         if self.exec_bot is None:
@@ -238,6 +292,8 @@ class PulsarOrchestrator:
                 mark = float(getattr(pos, "entry_premium_inr", 0.0) or 0.0)
             if callable(getattr(self.exec_bot, "close_position", None)):
                 self.exec_bot.close_position(coin_u, mark, reason, candles=candles)
+            if reason and "SL_HIT" in str(reason).upper():
+                self._last_sl_ts_by_coin[coin_u] = time.time()
             self.entered_contracts_this_cycle.discard(
                 extract_contract_symbol(pos).upper()
             )
@@ -256,6 +312,7 @@ class PulsarOrchestrator:
         if self.exec_bot is None:
             return None
 
+        self._sync_sl_cooldowns()
         seen = cycle_seen if cycle_seen is not None else set()
         symbol = extract_contract_symbol(contract).upper()
         coin = self._extract_coin(contract)
@@ -283,6 +340,43 @@ class PulsarOrchestrator:
         if alloc_inr <= 0:
             self.gate_telemetry.record("zero_alloc", f"alloc_zero:{symbol}")
             print(f"[Exec skipped] Insufficient allocation for {symbol}", flush=True)
+            return None
+
+        book_quote: dict[str, Any] = {}
+        if callable(getattr(self.exec_bot, "_fetch_book", None)):
+            try:
+                book_quote = self.exec_bot._fetch_book(symbol) or {}
+            except Exception:
+                book_quote = {}
+        else:
+            try:
+                book_quote = fetch_option_book_quote(symbol) or {}
+            except Exception:
+                book_quote = {}
+
+        p_cfg = getattr(self.cfg, "pulsar", self.cfg)
+        fee_pct = float(getattr(p_cfg, "fee_pct", 0.05) or 0.05)
+        gst_pct = float(getattr(p_cfg, "gst_on_fee_pct", 18.0) or 18.0)
+        fee_rate = (fee_pct / 100.0) * (1.0 + gst_pct / 100.0)
+        tp_pct = float(getattr(p_cfg, "tp_pct", 30.0) or 30.0)
+
+        allowed, gate_reason = can_enter_trade(
+            coin=coin,
+            contract_sym=symbol,
+            book=book_quote,
+            allocation_inr=alloc_inr,
+            fee_rate=fee_rate,
+            entry_slip_bps=float(getattr(self.exec_bot, "entry_slippage_bps", 25.0) or 25.0),
+            exit_slip_bps=float(getattr(self.exec_bot, "exit_slippage_bps", 35.0) or 35.0),
+            tp_pct=tp_pct,
+            max_spread_pct=float(getattr(self.exec_bot, "max_spread_pct", 15.0) or 15.0),
+            last_sl_ts=self._last_sl_ts_by_coin.get(coin, 0.0),
+            cooldown_sec=self._post_sl_cooldown_sec,
+            now_ts=time.time(),
+        )
+        if not allowed:
+            self.gate_telemetry.record("blocked_contract", f"gate:{coin}:{gate_reason}")
+            print(f"[Exec skipped] Pre-trade gate blocked {coin} ({symbol}): {gate_reason}", flush=True)
             return None
 
         seen.add(symbol)
@@ -538,6 +632,7 @@ class PulsarOrchestrator:
                 time.sleep(sleep_for)
 
         auto_close_open_positions(self, self.latest_quotes, reason="SESSION_WINDOW_END")
+        self._sync_sl_cooldowns()
         gate_line = self.gate_telemetry.summary_line(self.session_id)
         self.last_gate_summary = gate_line
         print(gate_line, flush=True)
