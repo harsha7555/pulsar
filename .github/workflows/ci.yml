@@ -127,6 +127,9 @@ jobs:
           SYMBOLS = ("BTC", "ETH", "SOL")
           SL_PCT = 20.0
           TP_PCT = 30.0
+          ENTRY_SLIPPAGE_BPS = float(os.environ.get("PULSAR_ENTRY_SLIPPAGE_BPS", "25") or "25")
+          EXIT_SLIPPAGE_BPS = float(os.environ.get("PULSAR_EXIT_SLIPPAGE_BPS", "35") or "35")
+          MAX_SPREAD_PCT = float(os.environ.get("PULSAR_MAX_SPREAD_PCT", "15.0") or "15.0")
           VALID_TIMEFRAMES = {
               "1m": 60_000,
               "5m": 300_000,
@@ -302,9 +305,19 @@ jobs:
           fee_rate = (fee_pct / 100.0) * (1.0 + gst_on_fee_pct / 100.0)
 
           class _FallbackPaperExecBot:
-              def __init__(self, initial_capital_inr: float = 100000.0, fee_rate_val: float = 0.0) -> None:
+              def __init__(
+                  self,
+                  initial_capital_inr: float = 100000.0,
+                  fee_rate_val: float = 0.0,
+                  entry_slippage_bps: float = ENTRY_SLIPPAGE_BPS,
+                  exit_slippage_bps: float = EXIT_SLIPPAGE_BPS,
+                  max_spread_pct: float = MAX_SPREAD_PCT,
+              ) -> None:
                   self.initial_capital_inr = float(initial_capital_inr)
                   self.fee_rate = float(fee_rate_val)
+                  self.entry_slippage_mult = 1.0 + max(0.0, float(entry_slippage_bps)) / 10000.0
+                  self.exit_slippage_mult = max(0.0, 1.0 - max(0.0, float(exit_slippage_bps)) / 10000.0)
+                  self.max_spread_pct = float(max_spread_pct)
                   self.cash_balance = float(initial_capital_inr)
                   self.realized_pnl_inr = 0.0
                   self.total_fees_inr = 0.0
@@ -323,6 +336,22 @@ jobs:
                   )
                   self.cash_balance = round(self.initial_capital_inr + self.realized_pnl_inr - open_cost, 2)
 
+              @staticmethod
+              def _effective_book_slippage(book: dict, side_mult: float, max_spread_pct: float) -> float:
+                  bid = float((book or {}).get("best_bid_usd") or 0.0)
+                  ask = float((book or {}).get("best_ask_usd") or 0.0)
+                  if bid > 0 and ask >= bid:
+                      mid = (bid + ask) / 2.0
+                      spread_pct = ((ask - bid) / mid) * 100.0 if mid > 0 else 0.0
+                      if spread_pct > max_spread_pct:
+                          half_spread_mult = (ask - bid) / ask if ask > 0 else 0.0
+                          return (
+                              max(side_mult, 1.0 + min(0.10, half_spread_mult))
+                              if side_mult >= 1.0
+                              else max(0.0, 1.0 - min(0.10, half_spread_mult))
+                          )
+                  return side_mult
+
               def open_position(self, contract, spot_ltp, summary="", candles=(), allocation_inr=10000.0):
                   sym = getattr(contract, "contract_symbol", None) or str(contract)
                   budget = min(float(allocation_inr or 0.0), self.cash_balance)
@@ -334,7 +363,9 @@ jobs:
 
                   book = fetch_option_book_quote(sym)
                   ask_usd = float(book.get("best_ask_usd") or getattr(contract, "ask_usd", 0.0) or 0.0)
-                  prem_usd = ask_usd if ask_usd > 0 else float(getattr(contract, "premium_usd", 0.0) or 0.0)
+                  raw_prem_usd = ask_usd if ask_usd > 0 else float(getattr(contract, "premium_usd", 0.0) or 0.0)
+                  buy_mult = self._effective_book_slippage(book, self.entry_slippage_mult, self.max_spread_pct)
+                  prem_usd = round(raw_prem_usd * buy_mult, 6) if raw_prem_usd > 0 else 0.0
                   lot_size = float(book.get("lot_size") or getattr(contract, "lot_size", 1.0) or 1.0)
                   unit_cost_inr = (prem_usd * usd_inr * lot_size) if prem_usd > 0 else 0.0
 
@@ -359,6 +390,7 @@ jobs:
                       "contract": sym,
                       "side": side,
                       "entry_spot": float(spot_ltp),
+                      "raw_ask_usd": raw_prem_usd,
                       "entry_premium_usd": prem_usd,
                       "entry_premium_inr": notional,
                       "entry_fee_inr": entry_fee,
@@ -372,8 +404,9 @@ jobs:
                   self.positions[sym] = pos
                   self._reconcile_cash()
                   msg = (
-                      f"[OPEN] {sym} ({side}) qty={qty} @ ask=${prem_usd:.2f} spot={float(spot_ltp):.2f} "
-                      f"| cost=INR {total_cost:,.2f} (fee={entry_fee:.2f}) | cash=INR {self.cash_balance:,.2f} | tf={timeframe}"
+                      f"[OPEN] {sym} ({side}) qty={qty} @ fill_ask=${prem_usd:.2f} (raw=${raw_prem_usd:.2f}) "
+                      f"spot={float(spot_ltp):.2f} | cost=INR {total_cost:,.2f} (fee={entry_fee:.2f}) "
+                      f"| cash=INR {self.cash_balance:,.2f} | tf={timeframe}"
                   )
                   print(msg, flush=True)
                   meta = {
@@ -399,7 +432,9 @@ jobs:
                   lot_size = float(pos.get("lot_size") or 1.0)
                   book = fetch_option_book_quote(sym)
                   if book.get("best_bid_usd", 0.0) > 0:
-                      return round(float(book["best_bid_usd"]) * usd_inr * lot_size * qty, 2)
+                      sell_mult = min(self.exit_slippage_mult, self._effective_book_slippage(book, 1.0, self.max_spread_pct))
+                      adj_bid = float(book["best_bid_usd"]) * sell_mult
+                      return round(adj_bid * usd_inr * lot_size * qty, 2)
 
                   entry_spot = float(pos.get("entry_spot") or spot_ltp or 0.0)
                   cost = float(pos.get("entry_premium_inr") or pos.get("total_cost_inr") or 0.0)
@@ -413,9 +448,9 @@ jobs:
                   else:
                       sign = 1.0 if pos.get("side") == "CE" else -1.0
                       pct_change = max(-0.99, ((spot_ltp - entry_spot) / entry_spot) * sign * 10.0)
-                  return round(max(0.0, cost * (1.0 + pct_change)), 2)
+                  return round(max(0.0, cost * (1.0 + pct_change) * self.exit_slippage_mult), 2)
 
-              def close_position(self, symbol_or_coin, mark_prem, reason, candles=()):
+              def close_position(self, symbol_or_coin, mark_prem, reason, candles=(), pre_slipped: bool = False):
                   key = None
                   for k in list(self.positions.keys()):
                       if k == symbol_or_coin or k.startswith(f"{symbol_or_coin}-"):
@@ -428,7 +463,9 @@ jobs:
                   entry_fee = float(pos.get("entry_fee_inr") or 0.0)
                   marked = float(pos.get("mark_premium_inr") or 0.0) if isinstance(pos, dict) else 0.0
                   passed = float(mark_prem or 0.0)
-                  gross_proceeds = passed if passed > 0 else (marked if marked > 0 else entry_cost)
+                  raw_proceeds = passed if passed > 0 else (marked if marked > 0 else entry_cost)
+                  already_slipped = bool(pre_slipped or pos.get("_mark_pre_slipped", False))
+                  gross_proceeds = round(raw_proceeds if already_slipped else (raw_proceeds * self.exit_slippage_mult), 2)
                   exit_fee = round(gross_proceeds * self.fee_rate, 2)
                   net_proceeds = round(gross_proceeds - exit_fee, 2)
 
@@ -539,7 +576,8 @@ jobs:
               f"alpha={type(orch.alpha_suite).__name__ if orch.alpha_suite else 'None'} "
               f"pulsar={type(orch.pulsar).__name__ if orch.pulsar else 'None'} "
               f"exec={type(orch.exec_bot).__name__}({exec_source}) "
-              f"SL={SL_PCT:.0f}% TP={TP_PCT:.0f}% fee_rate={fee_rate*100:.4f}% targets={len(targets)}",
+              f"SL={SL_PCT:.0f}% TP={TP_PCT:.0f}% fee_rate={fee_rate*100:.4f}% "
+              f"slip=({ENTRY_SLIPPAGE_BPS:.0f}/{EXIT_SLIPPAGE_BPS:.0f})bps targets={len(targets)}",
               flush=True,
           )
 
@@ -568,7 +606,9 @@ jobs:
           deadline_mono = time.monotonic() + loop_seconds
           end_ist = datetime.fromtimestamp(start_utc.timestamp() + loop_seconds, tz=ist)
           session_notes = [
-              f"Live window: {start_ist.strftime('%H:%M IST')} -> {end_ist.strftime('%H:%M IST')} ({effective_hours}h, tf={timeframe}, SL={SL_PCT:.0f}%, TP={TP_PCT:.0f}%)."
+              f"Live window: {start_ist.strftime('%H:%M IST')} -> {end_ist.strftime('%H:%M IST')} "
+              f"({effective_hours}h, tf={timeframe}, SL={SL_PCT:.0f}%, TP={TP_PCT:.0f}%, "
+              f"slip={ENTRY_SLIPPAGE_BPS:.0f}/{EXIT_SLIPPAGE_BPS:.0f}bps)."
           ]
           if effective_hours < requested_hours:
               session_notes.append("Trimmed from 6.0h to 5.75h for safe EOD square-off before 6h runner limit.")
@@ -637,9 +677,15 @@ jobs:
                   mark_val = _mark_value_inr(pos, spot_ltp, cost)
                   pnl_pct = ((mark_val - cost) / cost) * 100.0
                   if pnl_pct <= -SL_PCT:
-                      exec_bot.close_position(contract_sym, mark_val, f"SL_HIT ({pnl_pct:+.1f}%)")
+                      if isinstance(exec_bot, _FallbackPaperExecBot):
+                          exec_bot.close_position(contract_sym, mark_val, f"SL_HIT ({pnl_pct:+.1f}%)", pre_slipped=True)
+                      else:
+                          exec_bot.close_position(contract_sym, mark_val, f"SL_HIT ({pnl_pct:+.1f}%)")
                   elif pnl_pct >= TP_PCT:
-                      exec_bot.close_position(contract_sym, mark_val, f"TP_HIT ({pnl_pct:+.1f}%)")
+                      if isinstance(exec_bot, _FallbackPaperExecBot):
+                          exec_bot.close_position(contract_sym, mark_val, f"TP_HIT ({pnl_pct:+.1f}%)", pre_slipped=True)
+                      else:
+                          exec_bot.close_position(contract_sym, mark_val, f"TP_HIT ({pnl_pct:+.1f}%)")
 
           def _run_cycle() -> bool:
               if getattr(cfg, "universe", None) is not None and hasattr(cfg.universe, "timeframe"):
@@ -721,6 +767,7 @@ jobs:
                   mark_val = _mark_value_inr(pos, spot_ltp, cost) if spot_ltp > 0 else cost
                   if isinstance(pos, dict):
                       pos["mark_premium_inr"] = mark_val
+                      pos["_mark_pre_slipped"] = True if spot_ltp > 0 else False
 
           runtime_fixes.auto_close_open_positions = _quiet_auto_close
           try:
