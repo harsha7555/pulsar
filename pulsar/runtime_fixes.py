@@ -12,6 +12,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 CANDLES_URL = "https://public.coindcx.com/market_data/candles/"
 OPTIONS_TICKERS_URL = "https://public.coindcx.com/market_data/v3/options/tickers"
+OPTIONS_BOOK_URL_TMPL = "https://public.coindcx.com/market_data/v3/orderbook/{symbol}/20"
 DEFAULT_PAIRS = {
     "BTC": "B-BTC_USDT",
     "ETH": "B-ETH_USDT",
@@ -20,7 +21,8 @@ DEFAULT_PAIRS = {
 EXPIRY_RE = re.compile(r"-(\d{2}[A-Z]{3}\d{2})-")
 SYMBOL_RE = re.compile(r"contract_symbol='([^']+)'")
 STALE_TS_MS = 1766788200000
-_OPTIONS_CACHE: dict[str, Any] = {"ts": 0.0, "fetched_epoch": 0.0, "rows": []}
+_OPTIONS_CACHE: dict[str, Any] = {"ts": 0.0, "fetched_epoch": 0.0, "rows": [], "logged_sample": False}
+_DEPTH_CACHE: dict[str, tuple[float, float, float]] = {}
 
 
 def _trade_field(trade: Any, *names: str, default: Any = None) -> Any:
@@ -136,8 +138,71 @@ def _extract_row_ts_ms(row: dict[str, Any], fallback_ms: int) -> int:
     return fallback_ms
 
 
+def _parse_side_levels(side_obj: Any, is_ask: bool) -> float:
+    prices: list[float] = []
+    if isinstance(side_obj, dict):
+        for k in side_obj.keys():
+            try:
+                p = float(k)
+                if p > 0:
+                    prices.append(p)
+            except (TypeError, ValueError):
+                continue
+    elif isinstance(side_obj, list):
+        for item in side_obj:
+            if isinstance(item, (list, tuple)) and item:
+                try:
+                    p = float(item[0])
+                    if p > 0:
+                        prices.append(p)
+                except (TypeError, ValueError):
+                    continue
+            elif isinstance(item, dict):
+                for k in ("price", "p", "rate"):
+                    if item.get(k) is not None:
+                        try:
+                            p = float(item[k])
+                            if p > 0:
+                                prices.append(p)
+                                break
+                        except (TypeError, ValueError):
+                            pass
+    if not prices:
+        return 0.0
+    return min(prices) if is_ask else max(prices)
+
+
+def _fetch_depth_bid_ask(symbol: str, ttl_seconds: float = 15.0) -> tuple[float, float]:
+    if not symbol:
+        return 0.0, 0.0
+    now_mono = time.monotonic()
+    cached = _DEPTH_CACHE.get(symbol)
+    if cached and (now_mono - cached[0]) <= ttl_seconds:
+        return cached[1], cached[2]
+    bid = 0.0
+    ask = 0.0
+    for candidate_sym in (symbol, symbol.replace("-", "_")):
+        try:
+            url = OPTIONS_BOOK_URL_TMPL.format(symbol=candidate_sym)
+            resp = requests.get(url, timeout=4.0)
+            if not resp.ok:
+                continue
+            payload = resp.json()
+            if not isinstance(payload, dict):
+                continue
+            book = payload.get("data") if isinstance(payload.get("data"), dict) else payload
+            bid = _parse_side_levels(book.get("bids") or book.get("buy"), is_ask=False)
+            ask = _parse_side_levels(book.get("asks") or book.get("sell"), is_ask=True)
+            if bid > 0.0 or ask > 0.0:
+                break
+        except Exception:
+            continue
+    _DEPTH_CACHE[symbol] = (now_mono, bid, ask)
+    return bid, ask
+
+
 def fetch_option_book_quote(contract_or_sym: Any, ttl_seconds: float = 15.0) -> dict[str, Any]:
-    """Best-effort CoinDCX options ticker lookup returning best_bid, best_ask, mark, lot_size, and age."""
+    """Best-effort CoinDCX options ticker + depth lookup returning best_bid, best_ask, mark, lot_size, and age."""
     symbol = extract_contract_symbol(contract_or_sym)
     target = _norm_sym(symbol)
     now_mono = time.monotonic()
@@ -162,6 +227,14 @@ def fetch_option_book_quote(contract_or_sym: Any, ttl_seconds: float = 15.0) -> 
                     _OPTIONS_CACHE["rows"] = rows
                     _OPTIONS_CACHE["fetched_epoch"] = fetched_epoch
                     _OPTIONS_CACHE["ts"] = time.monotonic()
+                    if not _OPTIONS_CACHE.get("logged_sample"):
+                        sample = rows[0] if isinstance(rows[0], dict) else {}
+                        print(
+                            f"[BOOK-SAMPLE] count={len(rows)} keys={sorted(sample.keys())} "
+                            f"sample_sym={sample.get('instrument_name') or sample.get('symbol') or sample.get('pair')}",
+                            flush=True,
+                        )
+                        _OPTIONS_CACHE["logged_sample"] = True
         except Exception:
             pass
 
@@ -207,7 +280,19 @@ def fetch_option_book_quote(contract_or_sym: Any, ttl_seconds: float = 15.0) -> 
         lot = _f("lot_size", "contract_size", "min_qty", "qty_step") or 1.0
         ts_ms = _extract_row_ts_ms(row, int(fetched_epoch * 1000))
         age_sec = max(0.0, round(now_epoch - (ts_ms / 1000.0), 2))
-        source = "coindcx_book" if (bid > 0.0 or ask > 0.0) else ("coindcx_mark_only" if mark > 0.0 else "empty_book")
+
+        source = "coindcx_book"
+        if bid <= 0.0 and ask <= 0.0:
+            depth_bid, depth_ask = _fetch_depth_bid_ask(symbol, ttl_seconds=ttl_seconds)
+            if depth_bid > 0.0 or depth_ask > 0.0:
+                bid = depth_bid
+                ask = depth_ask
+                source = "coindcx_orderbook"
+            elif mark > 0.0:
+                source = "coindcx_mark_only"
+            else:
+                source = "empty_book"
+
         return {
             "symbol": symbol,
             "best_bid_usd": bid,
