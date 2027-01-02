@@ -241,14 +241,25 @@ jobs:
 
               def open_position(self, contract, spot_ltp, summary="", candles=(), allocation_inr=10000.0):
                   sym = getattr(contract, "contract_symbol", None) or str(contract)
-                  alloc = min(float(allocation_inr or 0.0), self.cash_balance)
-                  if alloc <= 0:
+                  budget = min(float(allocation_inr or 0.0), self.cash_balance)
+                  if budget <= 0:
                       return None
-                  self.cash_balance = round(self.cash_balance - alloc, 2)
-                  self.trades_taken += 1
                   side = str(getattr(contract, "option_type", "") or ("PE" if sym.endswith("-PE") else "CE")).upper()
                   delta = float(getattr(contract, "delta", 0.5 if side == "CE" else -0.5) or 0.5)
                   prem_usd = float(getattr(contract, "premium_usd", 0.0) or 0.0)
+                  usd_inr = float(getattr(getattr(self, "orch_ref", None), "usd_inr_rate", 85.0) or 85.0)
+                  lot_size = float(getattr(contract, "lot_size", 1.0) or 1.0)
+                  unit_cost_inr = (prem_usd * usd_inr * lot_size) if prem_usd > 0 else 0.0
+                  if unit_cost_inr > 0:
+                      qty = int(budget // unit_cost_inr)
+                      if qty <= 0:
+                          return None
+                      alloc = round(qty * unit_cost_inr, 2)
+                  else:
+                      qty = 1
+                      alloc = round(budget, 2)
+                  self.cash_balance = round(self.cash_balance - alloc, 2)
+                  self.trades_taken += 1
                   pos = {
                       "contract": sym,
                       "side": side,
@@ -257,12 +268,13 @@ jobs:
                       "entry_premium_inr": alloc,
                       "total_cost_inr": alloc,
                       "delta": delta,
-                      "quantity": 1.0,
+                      "quantity": float(qty),
+                      "unit_cost_inr": unit_cost_inr,
                       "summary": str(summary),
                   }
                   self.positions[sym] = pos
                   msg = (
-                      f"[OPEN] {sym} ({side}) @ spot={float(spot_ltp):.2f} | alloc=INR {alloc:,.2f} "
+                      f"[OPEN] {sym} ({side}) qty={qty} @ spot={float(spot_ltp):.2f} | alloc=INR {alloc:,.2f} "
                       f"| cash=INR {self.cash_balance:,.2f} | tf={timeframe} | SL=-{SL_PCT:.0f}% TP=+{TP_PCT:.0f}%"
                   )
                   print(msg, flush=True)
